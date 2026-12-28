@@ -27,7 +27,7 @@
 # is never touched.
 #
 # Overrides, for tests and scripts/dev/publish-judge.sh only: TOOLCHAINS_PIN, TOOLCHAINS_URL_BASE,
-# TOOLCHAINS_PLATFORM, TOOLCHAINS_CPUINFO, TOOLCHAINS_HOME.
+# TOOLCHAINS_PLATFORM, TOOLCHAINS_CPUINFO, TOOLCHAINS_HOME, TOOLCHAINS_STALL_SECS.
 set -euo pipefail
 here=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=scripts/ci/lib.sh
@@ -81,6 +81,7 @@ fi
 
 pin=${TOOLCHAINS_PIN:-$here/../../toolchains.pin}
 [ -f "$pin" ] || skip "no toolchains.pin"
+pin_key='' pin_sha256='' # read_pin sets them
 read_pin "$pin" "$slug" || give_up "toolchains.pin is malformed"
 [ -n "$pin_key" ] || skip "toolchains.pin pins no toolchain for $slug"
 [ "$pin_key" = "$key" ] || give_up "the pinned toolchain was built from other sources"
@@ -92,8 +93,12 @@ mkdir -p "$cache" || give_up "cannot create the cache directory"
 tmp=$(mktemp -d "$cache/.get-toolchain.XXXXXXXX") || give_up "cannot write to the cache directory"
 name=toolchain-$slug-$key
 archive=$tmp/$name.tar.zst
-# As in get-judge.sh, for up to 2 GiB: a stalled download costs about ten minutes at most.
+# A try ends when it has run below 1 MB/s for 20 s (a stall), or after 300 s in any case: enough
+# for 2 GiB at 7.2 MB/s. --max-time starts again at each retry, and none starts later than 300 s
+# after the first try did, so the whole takes about ten minutes at most, and one that only stalls
+# about a minute and a half.
 curl -fsSL --proto '=https,file' --proto-redir '=https' --connect-timeout 10 --max-time 300 \
+  --speed-limit 1000000 --speed-time "${TOOLCHAINS_STALL_SECS:-20}" \
   --retry 3 --retry-max-time 300 --max-filesize "$MAX_BYTES" -o "$archive" \
   "${TOOLCHAINS_URL_BASE:-$RELEASES/$name}/$name.tar.zst" ||
   give_up "download failed"

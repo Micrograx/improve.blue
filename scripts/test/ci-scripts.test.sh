@@ -22,7 +22,7 @@ trap 'rm -rf "$BASE"' EXIT
 # Nothing from the caller's environment steers the scripts under test.
 unset GITHUB_ACTIONS GITHUB_OUTPUT GITHUB_STEP_SUMMARY RUNNER_TEMP CB_REHEARSAL CB_UPLC_CACHE CB_PQV_CACHE STUB_DIR FAKE \
   JUDGES_PIN JUDGES_URL_BASE JUDGES_PLATFORM JUDGES_CPUINFO TOOLCHAINS_PIN TOOLCHAINS_URL_BASE \
-  TOOLCHAINS_PLATFORM TOOLCHAINS_CPUINFO TOOLCHAINS_HOME TOOLCHAINS_MAX_BYTES \
+  TOOLCHAINS_PLATFORM TOOLCHAINS_CPUINFO TOOLCHAINS_HOME TOOLCHAINS_MAX_BYTES TOOLCHAINS_STALL_SECS \
   BASELINE PR HEAD_SHA AUTHOR LOGIN LOGIN_ID ARTIFACTS CONCLUSION SLUG ID STAGE LANDING BY \
   BY_ID RUNS DIFFERENTIAL SHA REPO HEAD_OWNER HEAD_BRANCH BASE_REF ACTOR CAP
 export PATH="$STUB:$PATH"
@@ -1388,6 +1388,72 @@ test_get_toolchain_refuses_a_bad_archive() {
       other-key) expect "$c: the spies work" test -s spied ;;
     esac
   done
+}
+
+# stalling_server <n>: serves ./rel over https on localhost, with a certificate that curl trusts
+# here. Its first <n> answers stop halfway and stay open for 8 s; the later ones are whole. Each
+# request is a line in ./requests. Points TOOLCHAINS_URL_BASE at it; the server is SERVER_PID.
+stalling_server() {
+  openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=localhost -addext subjectAltName=DNS:localhost \
+    -keyout server.key -out server.crt >/dev/null 2>&1
+  cat >server.py <<'PY'
+import http.server, os, ssl, sys, time
+
+stalls = int(sys.argv[1])
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    seen = 0
+
+    def do_GET(self):
+        Handler.seen += 1
+        stall = Handler.seen <= stalls
+        with open("requests", "a") as f:
+            f.write(self.path + "\n")
+        with open("rel/" + os.path.basename(self.path), "rb") as f:
+            data = f.read()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data[: len(data) // 2] if stall else data)
+        self.wfile.flush()
+        if stall:
+            time.sleep(8)
+
+    def log_message(self, *args):
+        pass
+
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+server.daemon_threads = True
+context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+context.load_cert_chain("server.crt", "server.key")
+server.socket = context.wrap_socket(server.socket, server_side=True)
+with open("port.new", "w") as f:
+    f.write(str(server.server_address[1]))
+os.rename("port.new", "port")
+server.serve_forever()
+PY
+  : >requests
+  python3 -I server.py "$1" >server.log 2>&1 &
+  SERVER_PID=$!
+  local i=0
+  while [ ! -s port ]; do
+    i=$((i + 1))
+    [ "$i" -le 100 ] || { cat server.log && return 1; }
+    sleep 0.1
+  done
+  TOOLCHAINS_URL_BASE=https://localhost:$(cat port)
+  export TOOLCHAINS_URL_BASE CURL_CA_BUNDLE=$PWD/server.crt
+}
+
+# A download that stalls is given up early, which leaves time to try again.
+test_get_toolchain_retries_a_stalled_download() {
+  toolchain_release
+  stalling_server 1
+  trap 'kill "$SERVER_PID"' EXIT
+  TOOLCHAINS_STALL_SECS=1 get_toolchain
+  expect "no warning, got: $(cat log)" hasnt log '^::warning::'
+  expect "unpacked" test -x home/.cache/cb-toy/ghc/bin/ghc
+  expect "asked twice" test "$(wc -l <requests | tr -d ' ')" = 2
 }
 
 test_get_toolchain_needs_the_disk_space() {

@@ -215,14 +215,14 @@ of a pinned judge holds here too, with these differences:
 - the archive holds GHC's symlinks, so its members are not checked: the
   sha256 alone decides, and a `toolchains.pin` diff is reviewed as a change
   to the judge;
-- it works only in `/home/runner`, since GHC's package database holds
-  absolute paths, and needs room: the unpacked size and 2 GiB more;
+- it works only in a runner's home directory, since GHC's package database
+  holds absolute paths, and needs room: the unpacked size and 2 GiB more;
 - a release asset must be smaller than 2 GiB. `build-toolchain.sh` fails if
   the archive is not.
 
 `setup.sh` leaves `ghc/`, `cabal/`, `lib/`, `plutus/` and, last of all, `KEY`
 in that directory. `KEY` holds what this prints in the challenge's directory
-(`toolchain_key` in `scripts/ci/lib.sh`):
+(the function `toolchain_key` in `lib.sh`, which every CI script reads):
 
 ```bash
 find setup.sh build.sh packages.txt harness baseline -type f ! -name .DS_Store \
@@ -232,7 +232,10 @@ find setup.sh build.sh packages.txt harness baseline -type f ! -name .DS_Store \
 To publish and pin one, follow the three steps above: for such a challenge
 the Judges workflow builds the toolchain and no judge, and
 `scripts/dev/publish-judge.sh <slug> <run id>` publishes it and rewrites
-`toolchains.pin`. It needs `zstd` and room to unpack the archive once.
+`toolchains.pin`. It needs `zstd` and room to unpack the archive once. Run it
+in a clean checkout: the key is over the files that are there, so an
+untracked one under `harness/` or `baseline/` changes it, and the script then
+refuses the archive.
 
 ## Bumping cb
 

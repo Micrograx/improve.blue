@@ -62,6 +62,7 @@ cpuinfo=${JUDGES_CPUINFO:-/proc/cpuinfo}
 cpu_has "$cpuinfo" adx bmi2 || skip "this CPU lacks ADX or BMI2, which a prebuilt judge may use"
 pin=${JUDGES_PIN:-$here/../../judges.pin}
 [ -f "$pin" ] || skip "no judges.pin"
+pin_key='' pin_sha256='' # read_pin sets them
 read_pin "$pin" "$slug" || give_up "judges.pin is malformed"
 [ -n "$pin_key" ] || skip "judges.pin pins no judge for $slug"
 key=$pin_key
