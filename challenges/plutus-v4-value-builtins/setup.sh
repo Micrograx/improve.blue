@@ -340,6 +340,11 @@ if [ "$(cat "$D/KEY" 2>/dev/null)" != "$key" ]; then
     build_toolchain
 fi
 
+# Not part of the key, so looked at each time.
+for f in cost-model/*; do
+    cmp "$f" "$D/plutus/plutus-core/cost-model/data/${f##*/}" || die "$f is not plutus's at the pinned commit"
+done
+
 mkdir -p .bin
 cp "$D/plutus/reference" .bin/reference
 chmod 755 .bin/reference

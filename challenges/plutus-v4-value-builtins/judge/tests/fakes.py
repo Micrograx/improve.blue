@@ -19,14 +19,18 @@ from unittest import mock
 CHALLENGE = pathlib.Path(__file__).resolve().parents[2]
 
 HARNESS = r"""#!/bin/sh
-behaviour=@BEHAVIOUR@
+behaviour='@BEHAVIOUR@'
 if [ -n "${UNDER_CALLGRIND:-}" ]; then
     case $behaviour in
     callgrind-fails) echo "no luck" >&2; exit 1 ;;
     callgrind-hangs) exec sleep 60 ;;
     esac
+    exit 0
 fi
 case $1:$behaviour in
+bench:bench-fails | digest:digest-fails) echo "no luck" >&2; exit 1 ;;
+bench:bench-hangs | digest:digest-hangs) exec sleep 60 ;;
+bench:bench-prints-*) printf -- "${behaviour#bench-prints-}\\n" ;;
 digest:wrong-digest) grep '^OP ' "$2" | sed 's/.*/ok 00/' ;;
 digest:*) grep '^OP ' "$2" | sed 's/.*/ok aa/' ;;
 nf:lazy) grep '^OP ' "$2" | sed 's/.*/nf 3 0/' ;;
@@ -40,6 +44,7 @@ VALGRIND = r"""#!/bin/sh
 ir=1000
 if [ "$6" != 0 ]; then
     case $3 in */reference) ir=3000 ;; *) ir=2000 ;; esac
+    if grep -q "^behaviour='no-work'" "$3"; then ir=1000; fi
 fi
 echo "summary: $ir" >"${2#*=}"
 shift 2
@@ -73,9 +78,33 @@ def installed(judge, reference: str = "good", candidate: str = "good"):
             yield
 
 
+@contextlib.contextmanager
+def impatient(judge, role: str, program: str):
+    """Waits 1 s for that role's runs by `program` ("valgrind", or the binary
+    itself), not what the judge gives them. Yields the list of what it gave."""
+    real_run = judge.subprocess.run
+    given: list[float] = []
+
+    def run(cmd, **options):
+        by = "valgrind" if cmd[0] == "valgrind" else "binary"
+        exe = cmd[3] if by == "valgrind" else cmd[0]
+        if by == program and exe.endswith(f"/{role}"):
+            given.append(options["timeout"])
+            options["timeout"] = 1
+        return real_run(cmd, **options)
+
+    with mock.patch.object(judge.subprocess, "run", run):
+        yield given
+
+
+def run_all(judge, command: str) -> tuple[int, dict, str]:
+    """The exit code, the JSON and the stderr of `judge.py <command>`."""
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = judge.main(["judge.py", command])
+    return code, json.loads(out.getvalue()), err.getvalue()
+
+
 def run(judge, command: str) -> tuple[int, dict]:
     """The exit code and the JSON of `judge.py <command>`."""
-    out = io.StringIO()
-    with contextlib.redirect_stdout(out):
-        code = judge.main(["judge.py", command])
-    return code, json.loads(out.getvalue())
+    return run_all(judge, command)[:2]

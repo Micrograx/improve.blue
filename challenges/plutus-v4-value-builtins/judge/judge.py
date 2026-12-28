@@ -16,6 +16,7 @@ From Cerkoryn's scaffold for this challenge, Apache-2.0 (NOTICE).
 from __future__ import annotations
 
 import json
+import math
 import os
 import pathlib
 import random
@@ -40,10 +41,13 @@ POLICY_FILTER_MAX_IDS = 256
 VALUE_DATA_MAX_SIZE = 40_000
 MAX_INDEX_COUNT = 1024
 
-WALL_REPS = int(os.environ.get("CB_WALL_REPS", "40"))
+WALL_REPS = int(os.environ.get("CB_WALL_REPS", "600"))
 CALLGRIND_REPS = int(os.environ.get("CB_CALLGRIND_REPS", "20"))
 WALL_ATTEMPTS = 3
-CALLGRIND_TIMEOUT = 300  # seconds for one run
+# Seconds for one run of a binary.
+VERIFY_TIMEOUT = 120
+CALLGRIND_TIMEOUT = 300
+WALL_TIMEOUT = 60
 
 BUILTINS_ALL = (
     "insertCoin",
@@ -63,11 +67,11 @@ BUILTINS_ALL = (
 
 
 class InfraError(RuntimeError):
-    """Raised on environment or reference failures (maps to exit code 2)."""
+    """The reference, the judge or the machine is at fault (maps to exit code 2)."""
 
 
 class Refusal(RuntimeError):
-    """Raised by score when the candidate is at fault (maps to exit code 1)."""
+    """The candidate is at fault (maps to exit code 1)."""
 
 
 # ---------------------------------------------------------------------------
@@ -451,19 +455,25 @@ def write_workload_file(wl: dict[str, Any], path: pathlib.Path) -> None:
 # Subprocess runners (real Haskell binaries + Callgrind)
 # ---------------------------------------------------------------------------
 
-def _run_bin_lines(exe: pathlib.Path, subcmd: str, wl_path: pathlib.Path, *, is_ref: bool = False) -> list[str]:
-    proc = subprocess.run(
-        [str(exe), subcmd, str(wl_path)],
-        capture_output=True,
-        text=True,
-        timeout=600,
-    )
+def _fault(is_ref: bool) -> type[RuntimeError]:
+    """What to raise when a binary misbehaves."""
+    return InfraError if is_ref else Refusal
+
+
+def _run(cmd: list[str], exe: pathlib.Path, timeout: int, is_ref: bool) -> str:
+    """The stdout of `cmd`, which runs `exe` (itself, or under valgrind)."""
+    what = exe.name if cmd[0] == str(exe) else f"{exe.name} under {cmd[0]}"
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise _fault(is_ref)(f"{what}: over {timeout} s") from None
     if proc.returncode != 0:
-        msg = f"{exe.name} {subcmd} exited {proc.returncode}: {proc.stderr[-300:]}"
-        if is_ref:
-            raise InfraError(msg)
-        raise RuntimeError(msg)
-    return proc.stdout.splitlines()
+        raise _fault(is_ref)(f"{what} exited {proc.returncode}: {proc.stderr[-300:]}")
+    return proc.stdout
+
+
+def _run_bin_lines(exe: pathlib.Path, subcmd: str, wl_path: pathlib.Path, *, is_ref: bool = False) -> list[str]:
+    return _run([str(exe), subcmd, str(wl_path)], exe, VERIFY_TIMEOUT, is_ref).splitlines()
 
 
 def _parse_nf(line: str) -> tuple[int, int] | None:
@@ -474,7 +484,6 @@ def _parse_nf(line: str) -> tuple[int, int] | None:
 def _callgrind_ir(
     exe: pathlib.Path, wl_path: pathlib.Path, reps: int, filt: str = "all", *, is_ref: bool = False
 ) -> int:
-    failure = InfraError if is_ref else Refusal
     with tempfile.NamedTemporaryFile(suffix=".cg", delete=False) as tf:
         cg_path = pathlib.Path(tf.name)
     try:
@@ -489,15 +498,7 @@ def _callgrind_ir(
         ]
         if filt != "all":
             cmd.append(filt)
-        try:
-            proc = subprocess.run(cmd, capture_output=True, timeout=CALLGRIND_TIMEOUT)
-        except subprocess.TimeoutExpired:
-            raise failure(f"callgrind on {exe.name}: over {CALLGRIND_TIMEOUT} s") from None
-        if proc.returncode != 0:
-            raise failure(
-                f"callgrind failed on {exe.name} (rc={proc.returncode}): "
-                f"{proc.stderr.decode(errors='replace')[-300:]}"
-            )
+        _run(cmd, exe, CALLGRIND_TIMEOUT, is_ref)
         m = re.search(rb"^(?:summary|totals):\s+(\d+)", cg_path.read_bytes(), re.M)
         if not m:
             raise InfraError(f"callgrind output missing summary/totals for {exe.name}")
@@ -506,16 +507,15 @@ def _callgrind_ir(
         cg_path.unlink(missing_ok=True)
 
 
-def _wall_seconds(exe: pathlib.Path, wl_path: pathlib.Path, reps: int) -> float:
-    proc = subprocess.run(
-        [str(exe), "bench", str(wl_path), str(reps)],
-        capture_output=True,
-        text=True,
-        timeout=900,
-    )
-    if proc.returncode != 0:
-        raise RuntimeError(f"{exe.name} bench exited {proc.returncode}: {proc.stderr[-300:]}")
-    return float(proc.stdout.strip().split()[-1])
+def _wall_seconds(exe: pathlib.Path, wl_path: pathlib.Path, reps: int, *, is_ref: bool = False) -> float:
+    out = _run([str(exe), "bench", str(wl_path), str(reps)], exe, WALL_TIMEOUT, is_ref)
+    try:
+        seconds = float(out.split()[-1])
+    except (IndexError, ValueError):
+        seconds = math.nan
+    if not 0 < seconds < math.inf:
+        raise _fault(is_ref)(f"{exe.name} bench printed no time: {out[-100:]!r}")
+    return seconds
 
 
 # ---------------------------------------------------------------------------
@@ -712,8 +712,9 @@ def score(seed: int) -> dict[str, Any]:
         cand_base = _callgrind_ir(CAND_BIN, wl_path, 0, "all")
         ir_ref = _callgrind_ir(REF_BIN, wl_path, CALLGRIND_REPS, "all", is_ref=True) - ref_base
         ir_cand = _callgrind_ir(CAND_BIN, wl_path, CALLGRIND_REPS, "all") - cand_base
-        if ir_ref <= 0 or ir_cand <= 0:
-            raise InfraError(f"non-positive Callgrind Ir delta: ref={ir_ref}, cand={ir_cand}")
+        for role, ir, is_ref in (("reference", ir_ref, True), ("candidate", ir_cand, False)):
+            if ir <= 0:
+                raise _fault(is_ref)(f"non-positive Callgrind Ir delta of the {role}: {ir}")
 
         per_builtin: dict[str, dict[str, Any]] = {}
         if os.environ.get("CB_PER_BUILTIN") == "1":
@@ -730,7 +731,9 @@ def score(seed: int) -> dict[str, Any]:
                     }
 
         wall_info = run_paired_wall_guard(
-            lambda is_cand: _wall_seconds(CAND_BIN if is_cand else REF_BIN, wl_path, WALL_REPS),
+            lambda is_cand: _wall_seconds(
+                CAND_BIN if is_cand else REF_BIN, wl_path, WALL_REPS, is_ref=not is_cand
+            ),
             blocks=blocks,
             max_dispersion=max_disp,
         )
@@ -747,46 +750,37 @@ def score(seed: int) -> dict[str, Any]:
     }
 
 
+def _failed(cmd: str, detail: str, *, infra: bool) -> int:
+    """Prints the JSON that cb reads and returns the exit code."""
+    out: dict[str, Any] = {"ok": False, "detail": detail} if cmd == "verify" else {"error": detail}
+    if infra:
+        out["infra"] = True
+        # cb's reason for a score without a verdict is stderr's last lines.
+        print("judge.py:", " ".join(detail.split()), file=sys.stderr)
+    print(json.dumps(out))
+    return 2 if infra else 1
+
+
 def main(argv: list[str]) -> int:
     if len(argv) != 2 or argv[1] not in ("verify", "score"):
-        print(json.dumps({"ok": False, "infra": True, "detail": "usage: judge.py (verify|score)"}))
-        return 2
+        return _failed("verify", "usage: judge.py (verify|score)", infra=True)
     cmd = argv[1]
     seed_str = os.environ.get("CB_SEED")
     if seed_str is None:
-        msg = "CB_SEED environment variable is required"
-        print(json.dumps({"ok": False, "infra": True, "detail": msg} if cmd == "verify" else {"error": msg, "infra": True}))
-        return 2
+        return _failed(cmd, "CB_SEED environment variable is required", infra=True)
     try:
         seed = int(seed_str)
     except ValueError:
-        msg = f"invalid CB_SEED: {seed_str!r}"
-        print(json.dumps({"ok": False, "infra": True, "detail": msg} if cmd == "verify" else {"error": msg, "infra": True}))
-        return 2
+        return _failed(cmd, f"invalid CB_SEED: {seed_str!r}", infra=True)
 
     try:
-        if cmd == "verify":
-            res = verify(seed)
-            print(json.dumps(res))
-            return 0 if res.get("ok") else 1
-        res = score(seed)
-        print(json.dumps(res))
-        return 0
-    except InfraError as exc:
-        if cmd == "verify":
-            print(json.dumps({"ok": False, "infra": True, "detail": f"infra: {exc}"}))
-        else:
-            print(json.dumps({"error": f"infra: {exc}", "infra": True}))
-        return 2
+        res = verify(seed) if cmd == "verify" else score(seed)
     except Refusal as exc:
-        print(json.dumps({"error": str(exc)[-400:]}))
-        return 1
-    except Exception as exc:
-        if cmd == "verify":
-            print(json.dumps({"ok": False, "detail": str(exc)[-400:]}))
-            return 1
-        print(json.dumps({"error": str(exc)[-400:], "infra": True}))
-        return 2
+        return _failed(cmd, str(exc)[-400:], infra=False)
+    except Exception as exc:  # InfraError, and whatever else goes wrong in the judge
+        return _failed(cmd, f"infra: {exc or repr(exc)}"[-400:], infra=True)
+    print(json.dumps(res))
+    return 0 if cmd == "score" or res["ok"] else 1
 
 
 if __name__ == "__main__":

@@ -12,6 +12,30 @@ import fakes
 judge = fakes.load_judge()
 
 
+class Outcome(unittest.TestCase):
+    """What cb makes of it: preflight.rs, verify_infra and bench_error."""
+
+    def assert_refused(self, command: str) -> str:
+        code, out, _ = fakes.run_all(judge, command)
+        self.assertEqual(code, 1, out)
+        self.assertNotIn("infra", out)
+        if command == "verify":
+            self.assertIs(out["ok"], False)
+        detail = out["detail" if command == "verify" else "error"]
+        self.assertIn("candidate", detail)
+        return detail
+
+    def assert_infra(self, command: str) -> str:
+        code, out, err = fakes.run_all(judge, command)
+        self.assertEqual((code, out.get("infra")), (2, True), out)
+        if command == "verify":
+            self.assertIs(out["ok"], False)
+        # cb quotes stderr alone when a score fails.
+        self.assertEqual(err.count("\n"), 1, err)
+        self.assertTrue(err.startswith("judge.py: "), err)
+        return out["detail" if command == "verify" else "error"] + err
+
+
 class Verify(unittest.TestCase):
     def test_a_good_candidate_passes(self) -> None:
         with fakes.installed(judge):
@@ -42,7 +66,7 @@ class Verify(unittest.TestCase):
             self.assertEqual((code, out["infra"]), (2, True), out)
 
 
-class Score(unittest.TestCase):
+class Score(Outcome):
     def test_speedup_is_the_ratio_of_the_counts_without_loading(self) -> None:
         with fakes.installed(judge):
             code, out = fakes.run(judge, "score")
@@ -50,52 +74,72 @@ class Score(unittest.TestCase):
         self.assertEqual(out["metrics"]["speedup"], 2.0)
         self.assertEqual(out["metrics"]["guard"], "pass")
 
-    # cb counts an `error` without `"infra": true` as a refusal (preflight.rs, bench_error).
-    def test_candidate_callgrind_failure_is_a_refusal(self) -> None:
-        with fakes.installed(judge, candidate="callgrind-fails"):
-            code, out = fakes.run(judge, "score")
-        self.assertEqual(code, 1, out)
-        self.assertNotIn("infra", out)
-        self.assertIn("candidate", out["error"])
-        self.assertIn("no luck", out["error"])
+    def test_a_candidate_that_does_no_counted_work_is_refused(self) -> None:
+        with fakes.installed(judge, candidate="no-work"):
+            self.assert_refused("score")
+        with fakes.installed(judge, reference="no-work"):
+            self.assert_infra("score")
 
-    def test_reference_callgrind_failure_is_infra(self) -> None:
-        with fakes.installed(judge, reference="callgrind-fails"):
-            code, out = fakes.run(judge, "score")
-        self.assertEqual((code, out.get("infra")), (2, True), out)
-        self.assertIn("reference", out["error"])
 
-    def score_with_one_that_hangs(self, role: str) -> tuple[int, dict]:
-        """Score, not waiting the 300 s that the judge gives the binary that hangs."""
-        real_run = judge.subprocess.run
-        given = []
+class Fault(Outcome):
+    """A failure or a hang is the candidate's (refused) or the reference's (infra)."""
 
-        def run(cmd, **options):
-            if cmd[0] == "valgrind" and cmd[3].endswith(f"/{role}"):
-                given.append(options["timeout"])
-                options["timeout"] = 1
-            return real_run(cmd, **options)
+    # What misbehaves: the behaviour, the command that meets it, by which
+    # program it runs, and the seconds that the judge gives one such run.
+    HANGS = (
+        ("digest-hangs", "verify", "binary", 120),
+        ("callgrind-hangs", "score", "valgrind", 300),
+        ("bench-hangs", "score", "binary", 60),
+    )
+    FAILURES = (("digest-fails", "verify"), ("callgrind-fails", "score"), ("bench-fails", "score"))
 
-        with fakes.installed(judge, **{role: "callgrind-hangs"}), mock.patch.object(
-            judge.subprocess, "run", run
-        ):
-            result = fakes.run(judge, "score")
-        self.assertEqual(given, [300])
-        return result
+    def test_candidate_failure_is_a_refusal(self) -> None:
+        for behaviour, command in self.FAILURES:
+            with self.subTest(behaviour), fakes.installed(judge, candidate=behaviour):
+                self.assertIn("no luck", self.assert_refused(command))
 
-    def test_candidate_callgrind_timeout_is_a_refusal(self) -> None:
-        code, out = self.score_with_one_that_hangs("candidate")
-        self.assertEqual(code, 1, out)
-        self.assertNotIn("infra", out)
-        self.assertIn("candidate", out["error"])
+    def test_reference_failure_is_infra(self) -> None:
+        for behaviour, command in self.FAILURES:
+            with self.subTest(behaviour), fakes.installed(judge, reference=behaviour):
+                self.assertIn("no luck", self.assert_infra(command))
 
-    def test_reference_callgrind_timeout_is_infra(self) -> None:
-        code, out = self.score_with_one_that_hangs("reference")
-        self.assertEqual((code, out.get("infra")), (2, True), out)
+    def test_candidate_hang_is_a_refusal(self) -> None:
+        for behaviour, command, program, limit in self.HANGS:
+            with self.subTest(behaviour), fakes.installed(judge, candidate=behaviour):
+                with fakes.impatient(judge, "candidate", program) as given:
+                    self.assert_refused(command)
+                self.assertEqual(given, [limit])
+
+    def test_reference_hang_is_infra(self) -> None:
+        for behaviour, command, program, limit in self.HANGS:
+            with self.subTest(behaviour), fakes.installed(judge, reference=behaviour):
+                with fakes.impatient(judge, "reference", program) as given:
+                    self.assert_infra(command)
+                self.assertEqual(given, [limit])
+
+    def test_a_time_that_is_none_is_a_fault_of_who_reports_it(self) -> None:
+        for time in ("", "soon", "0", "-0.1", "nan", "inf", r"\377"):
+            with self.subTest(time):
+                with fakes.installed(judge, candidate=f"bench-prints-{time}"):
+                    self.assert_refused("score")
+                with fakes.installed(judge, reference=f"bench-prints-{time}"):
+                    self.assert_infra("score")
+
+    def test_the_judges_own_error_is_infra(self) -> None:
+        full = OSError(28, "No space left on device")
+        for command in ("verify", "score"):
+            with self.subTest(command), fakes.installed(judge), mock.patch.object(
+                judge, "write_workload_file", side_effect=full
+            ):
+                self.assertIn("No space left", self.assert_infra(command))
 
 
 class WallGuard(unittest.TestCase):
     """The scaffold's paired blocks, on made-up times."""
+
+    def test_a_timed_run_is_600_repetitions(self) -> None:
+        # cb runs the judge with an empty environment: the default counts.
+        self.assertEqual(judge.WALL_REPS, 600)
 
     @staticmethod
     def guard(times):
