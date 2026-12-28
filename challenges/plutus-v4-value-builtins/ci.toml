@@ -1,0 +1,5 @@
+# `cb preflight` compiles the baseline and four broken patches (plutus-core's modules that depend
+# on PlutusCore.Value, each time) and scores the baseline with Callgrind: too long for every pull
+# request. A maintainer dispatches the Preflight workflow instead. The judge's own tests
+# (judge/test.sh) do run on every pull request.
+preflight = "manual"
