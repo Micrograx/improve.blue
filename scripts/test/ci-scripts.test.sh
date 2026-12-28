@@ -3117,28 +3117,85 @@ test_check_challenges_refuses_unknown_arguments() {
   expect "no rustup or cargo ran" test -z "$(ls ran-* 2>/dev/null)"
 }
 
+# challenges_copy: ./repo, for running check-challenges.sh over every real challenge without
+# running anything of theirs (a setup.sh may build for a long time). It has the real scripts/ci,
+# but a stub get-judge.sh; rehearse.sh, which the "rehearsal" mode reads; and for each
+# challenges/<slug>/ its ci.toml, an empty judge/Cargo.toml or a stub judge/test.sh, whichever it
+# has, and a stub setup.sh. While no real challenge has a test.sh judge, the copy gets one more,
+# zz-not-rust. ./bin has rustup, cargo and cb. Every stub logs to ./calls; setup.sh and test.sh
+# log the directory they ran in.
+challenges_copy() {
+  mkdir -p bin repo/scripts/dev repo/challenges
+  cp -R "$CI" repo/scripts/ci
+  cp "$ROOT/scripts/dev/rehearse.sh" repo/scripts/dev/
+  local tool dir slug not_rust=false calls=$PWD/calls
+  for tool in rustup cargo cb; do
+    printf '#!/bin/sh\necho "%s $*" >>"%s"\n' "$tool" "$calls" >"bin/$tool"
+  done
+  chmod +x bin/*
+  printf '#!/bin/sh\necho "get-judge.sh $*" >>"%s"\n' "$calls" >repo/scripts/ci/get-judge.sh
+  # stub <file>: a script that logs its name and directory.
+  stub() {
+    printf '#!/bin/sh\necho "%s $PWD" >>"%s"\n' "$(basename "$1")" "$calls" >"$1"
+    chmod +x "$1"
+  }
+  for dir in "$ROOT"/challenges/*/; do
+    slug=$(basename "$dir")
+    mkdir -p "repo/challenges/$slug/judge"
+    stub "repo/challenges/$slug/setup.sh"
+    if [ -f "$dir/ci.toml" ]; then cp "$dir/ci.toml" "repo/challenges/$slug/"; fi
+    if [ -f "$dir/judge/Cargo.toml" ]; then
+      touch "repo/challenges/$slug/judge/Cargo.toml"
+    elif [ -f "$dir/judge/test.sh" ]; then
+      stub "repo/challenges/$slug/judge/test.sh"
+      [ -x "$dir/judge/test.sh" ] || chmod -x "repo/challenges/$slug/judge/test.sh"
+      not_rust=true
+    fi
+  done
+  if ! $not_rust; then
+    mkdir -p repo/challenges/zz-not-rust/judge
+    stub repo/challenges/zz-not-rust/setup.sh
+    stub repo/challenges/zz-not-rust/judge/test.sh
+  fi
+  : >calls
+}
+# copy_slugs: the challenges of ./repo. copy_mode <slug>: what its ci.toml says.
+copy_slugs() { (cd repo/challenges && for d in */; do printf '%s\n' "${d%/}"; done); }
+copy_mode() {
+  local m=''
+  [ ! -f "repo/challenges/$1/ci.toml" ] ||
+    m=$(sed -nE 's/^preflight = "(ci|rehearsal|manual)"$/\1/p' "repo/challenges/$1/ci.toml")
+  printf '%s\n' "${m:-ci}"
+}
+# not_rust_slugs: the challenges of ./repo whose judge is judge/test.sh.
+not_rust_slugs() {
+  local slug
+  for slug in $(copy_slugs); do
+    [ -f "repo/challenges/$slug/judge/Cargo.toml" ] || echo "$slug"
+  done
+}
+
 # The judge checks run for every challenge; its cb preflight runs here only when its ci.toml says
 # "ci" or it has none.
 test_check_challenges_runs_preflight_where_ci_toml_says() {
-  mkdir bin
-  for tool in rustup cargo cb; do
-    printf '#!/bin/sh\necho "%s $*" >>"%s/calls"\n' "$tool" "$PWD" >"bin/$tool"
-    chmod +x "bin/$tool"
-  done
-  : >calls
-  PATH=$PWD/bin:$PATH CB_BIN=$PWD/bin/cb "$ROOT/scripts/ci/check-challenges.sh" >out 2>&1
+  challenges_copy
+  PATH=$PWD/bin:$PATH CB_BIN=$PWD/bin/cb repo/scripts/ci/check-challenges.sh >out 2>&1 || { cat out; return 1; }
   local slug mode
-  for slug in aiken-lms:rehearsal plutus-falcon-512:manual plutus-ml-dsa-44:manual \
-    mldsa44-verify:ci plutus-slh-dsa:ci; do
-    mode=${slug#*:}
-    slug=${slug%:*}
+  for slug in $(copy_slugs); do
+    mode=$(copy_mode "$slug")
     expect "$slug: its judge is checked" has out "^=== $slug: judge$"
     if [ "$mode" = ci ]; then
       expect "$slug: cb preflight" has calls "^cb preflight $slug --out preflight-out$"
     else
-      expect "$slug: no cb preflight" hasnt calls "^cb preflight $slug"
+      expect "$slug: no cb preflight" hasnt calls "^cb preflight $slug "
       expect "$slug: says why" has out "^=== $slug: cb preflight skipped (ci.toml: $mode, "
     fi
+  done
+  expect "there is a test.sh judge" test -n "$(not_rust_slugs)"
+  for slug in $(not_rust_slugs); do
+    expect "$slug: get-judge.sh" has calls "^get-judge.sh $slug$"
+    expect "$slug: its stub setup.sh" has calls "^setup.sh .*/repo/challenges/$slug$"
+    expect "$slug: its stub test.sh" has calls "^test.sh .*/repo/challenges/$slug$"
   done
   # The one that says "rehearsal" is the one CI's rehearsal job preflights (R01).
   expect "ci.yml runs the rehearsal" has "$ROOT/.github/workflows/ci.yml" '^ *- run: scripts/dev/rehearse\.sh$'
@@ -3208,7 +3265,8 @@ test_check_challenges_refuses_a_bad_ci_toml() {
 # toy_repo: ./repo, a copy of the script with one challenge, toy, whose judge is judge/test.sh
 # (no Cargo.toml). get-judge.sh, setup.sh, test.sh, rustup, cargo and cb log to ./calls;
 # get-judge.sh fails unless run from the root, setup.sh and test.sh unless run from toy's
-# directory, and test.sh exits ${EXIT_TEST:-0}.
+# directory, and test.sh exits ${EXIT_TEST:-0}. get-judge.sh and setup.sh write the
+# CB_UPLC_CACHE they see to ./cache-get-judge and ./cache-setup.
 toy_repo() {
   mkdir -p bin repo/scripts/ci repo/challenges/toy/judge
   cp "$CI/check-challenges.sh" "$CI/lib.sh" repo/scripts/ci/
@@ -3217,10 +3275,10 @@ toy_repo() {
   for tool in rustup cargo cb; do
     printf '#!/bin/sh\necho "%s $*" >>"%s"\n' "$tool" "$calls" >"bin/$tool"
   done
-  printf '#!/bin/sh\n[ -d challenges/toy ] || exit 9\necho "get-judge.sh $*" >>"%s"\n' "$calls" \
-    >repo/scripts/ci/get-judge.sh
-  printf '#!/bin/sh\n[ -f challenge.toml ] || exit 9\necho setup.sh >>"%s"\n' "$calls" \
-    >repo/challenges/toy/setup.sh
+  printf '#!/bin/sh\n[ -d challenges/toy ] || exit 9\necho "get-judge.sh $*" >>"%s"\necho "${CB_UPLC_CACHE:-}" >"%s"\n' \
+    "$calls" "$PWD/cache-get-judge" >repo/scripts/ci/get-judge.sh
+  printf '#!/bin/sh\n[ -f challenge.toml ] || exit 9\necho setup.sh >>"%s"\necho "${CB_UPLC_CACHE:-}" >"%s"\n' \
+    "$calls" "$PWD/cache-setup" >repo/challenges/toy/setup.sh
   printf '#!/bin/sh\n[ -f challenge.toml ] || exit 9\necho test.sh >>"%s"\nexit ${EXIT_TEST:-0}\n' "$calls" \
     >repo/challenges/toy/judge/test.sh
   chmod +x bin/* repo/scripts/ci/get-judge.sh repo/challenges/toy/setup.sh repo/challenges/toy/judge/test.sh
@@ -3244,6 +3302,11 @@ test_check_challenges_runs_test_sh() {
   expect "the calls, in order, and no cargo" test "$(cat calls)" = \
     "$(printf '%s\n' 'get-judge.sh toy' setup.sh test.sh 'cb preflight toy --out preflight-out')"
   expect "its judge is checked" has out '^=== toy: judge$'
+  # On a runner the judge cache is under RUNNER_TEMP, for the seeding and for the setup.
+  GITHUB_ACTIONS=true RUNNER_TEMP=$PWD/runner check_toy
+  expect "on a runner: passes (got $rc)" test "$rc" = 0
+  expect "get-judge.sh sees a cache" test -n "$(cat cache-get-judge)"
+  expect "setup.sh sees the same one" test "$(cat cache-setup)" = "$(cat cache-get-judge)"
   printf 'preflight = "manual"\n' >repo/challenges/toy/ci.toml
   check_toy
   expect "manual: passes (got $rc)" test "$rc" = 0
@@ -3290,39 +3353,40 @@ test_check_challenges_prefers_cargo_toml_to_test_sh() {
 # The legs of `--shard I/N` together check every challenge exactly once (judge and preflight),
 # and each challenge's ci.toml still applies within a leg.
 test_check_challenges_shards_cover_every_challenge_once() {
-  mkdir bin
-  for tool in rustup cargo cb; do
-    printf '#!/bin/sh\necho "%s $*" >>"%s/calls"\n' "$tool" "$PWD" >"bin/$tool"
-    chmod +x "bin/$tool"
-  done
-  local all here n i slug count
-  all=$(cd "$ROOT/challenges" && for d in */; do printf '%s\n' "${d%/}"; done)
+  challenges_copy
+  local all here not_rust n i slug count script=repo/scripts/ci/check-challenges.sh
+  all=$(copy_slugs)
   here=$(for slug in $all; do
-    grep -Eq '^preflight = "(rehearsal|manual)"$' "$ROOT/challenges/$slug/ci.toml" 2>/dev/null || echo "$slug"
+    [ "$(copy_mode "$slug")" != ci ] || echo "$slug"
   done | LC_ALL=C sort)
+  not_rust=$(not_rust_slugs | LC_ALL=C sort)
+  expect "there is a test.sh judge" test -n "$not_rust"
   for n in 1 2 3 4 5 6 7 8 9; do
     : >tested
     : >preflighted
+    : >tested_sh
     for i in $(seq 1 "$n"); do
       : >calls
-      PATH=$PWD/bin:$PATH CB_BIN=$PWD/bin/cb "$ROOT/scripts/ci/check-challenges.sh" \
+      PATH=$PWD/bin:$PATH CB_BIN=$PWD/bin/cb "$script" \
         --shard "$i/$n" >out 2>&1 || { cat out; return 1; }
       expect "$i/$n: says its shard" has out "^check-challenges.sh: [0-9]* challenge(s) passed (shard $i/$n)$"
       sed -n 's/^=== \([a-z0-9-]*\): judge$/\1/p' out >>tested
       sed -n 's/^cb preflight \([a-z0-9-]*\) .*/\1/p' calls >>preflighted
+      sed -n 's|^test\.sh .*/repo/challenges/||p' calls >>tested_sh
     done
     expect "$n legs: every challenge's judge, once" test "$(LC_ALL=C sort tested)" = "$(printf '%s\n' "$all" | LC_ALL=C sort)"
     expect "$n legs: every preflight that runs here, once" test "$(LC_ALL=C sort preflighted)" = "$here"
+    expect "$n legs: every test.sh judge's test.sh, once" test "$(LC_ALL=C sort tested_sh)" = "$not_rust"
   done
   # Position 0 goes to leg 1; with more legs than challenges, the spare legs check none and pass.
   slug=$(printf '%s\n' "$all" | head -n 1)
   : >calls
-  PATH=$PWD/bin:$PATH CB_BIN=$PWD/bin/cb "$ROOT/scripts/ci/check-challenges.sh" --shard 1/9 >out 2>&1 || { cat out; return 1; }
+  PATH=$PWD/bin:$PATH CB_BIN=$PWD/bin/cb "$script" --shard 1/9 >out 2>&1 || { cat out; return 1; }
   expect "1/9: the first challenge" has out "^=== $slug: judge$"
   count=$(printf '%s\n' "$all" | wc -l | tr -d ' ')
   if [ "$count" -lt 9 ]; then
     : >calls
-    PATH=$PWD/bin:$PATH CB_BIN=$PWD/bin/cb "$ROOT/scripts/ci/check-challenges.sh" --shard 9/9 >out 2>&1 || { cat out; return 1; }
+    PATH=$PWD/bin:$PATH CB_BIN=$PWD/bin/cb "$script" --shard 9/9 >out 2>&1 || { cat out; return 1; }
     expect "9/9: no judge checked" hasnt out '^=== [a-z0-9-]*: judge$'
     expect "9/9: nothing ran" test ! -s calls
     expect "9/9: passes with none" has out '^check-challenges.sh: 0 challenge(s) passed (shard 9/9)$'
