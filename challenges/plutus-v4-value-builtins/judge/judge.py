@@ -47,7 +47,7 @@ WALL_ATTEMPTS = 3
 # Seconds for one run of a binary.
 VERIFY_TIMEOUT = 120
 CALLGRIND_TIMEOUT = 300
-WALL_TIMEOUT = 60
+WALL_TIMEOUT = 15
 
 BUILTINS_ALL = (
     "insertCoin",
@@ -501,7 +501,7 @@ def _callgrind_ir(
         _run(cmd, exe, CALLGRIND_TIMEOUT, is_ref)
         m = re.search(rb"^(?:summary|totals):\s+(\d+)", cg_path.read_bytes(), re.M)
         if not m:
-            raise InfraError(f"callgrind output missing summary/totals for {exe.name}")
+            raise _fault(is_ref)(f"callgrind reported no total for {exe.name}")
         return int(m.group(1))
     finally:
         cg_path.unlink(missing_ok=True)

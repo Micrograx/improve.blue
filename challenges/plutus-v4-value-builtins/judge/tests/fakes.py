@@ -46,7 +46,7 @@ if [ "$6" != 0 ]; then
     case $3 in */reference) ir=3000 ;; *) ir=2000 ;; esac
     if grep -q "^behaviour='no-work'" "$3"; then ir=1000; fi
 fi
-echo "summary: $ir" >"${2#*=}"
+if ! grep -q "^behaviour='callgrind-no-total'" "$3"; then echo "summary: $ir"; fi >"${2#*=}"
 shift 2
 UNDER_CALLGRIND=1 exec "$@"
 """

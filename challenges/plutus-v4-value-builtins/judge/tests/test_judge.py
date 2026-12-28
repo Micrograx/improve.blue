@@ -89,7 +89,7 @@ class Fault(Outcome):
     HANGS = (
         ("digest-hangs", "verify", "binary", 120),
         ("callgrind-hangs", "score", "valgrind", 300),
-        ("bench-hangs", "score", "binary", 60),
+        ("bench-hangs", "score", "binary", 15),
     )
     FAILURES = (("digest-fails", "verify"), ("callgrind-fails", "score"), ("bench-fails", "score"))
 
@@ -102,6 +102,12 @@ class Fault(Outcome):
         for behaviour, command in self.FAILURES:
             with self.subTest(behaviour), fakes.installed(judge, reference=behaviour):
                 self.assertIn("no luck", self.assert_infra(command))
+
+    def test_a_callgrind_run_without_a_total_is_a_fault_of_whose_it_was(self) -> None:
+        with fakes.installed(judge, candidate="callgrind-no-total"):
+            self.assertIn("no total", self.assert_refused("score"))
+        with fakes.installed(judge, reference="callgrind-no-total"):
+            self.assertIn("no total", self.assert_infra("score"))
 
     def test_candidate_hang_is_a_refusal(self) -> None:
         for behaviour, command, program, limit in self.HANGS:
