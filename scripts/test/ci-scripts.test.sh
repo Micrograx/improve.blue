@@ -3205,6 +3205,88 @@ test_check_challenges_refuses_a_bad_ci_toml() {
   expect "rehearsal: no cb preflight here" hasnt calls '^cb preflight one '
 }
 
+# toy_repo: ./repo, a copy of the script with one challenge, toy, whose judge is judge/test.sh
+# (no Cargo.toml). get-judge.sh, setup.sh, test.sh, rustup, cargo and cb log to ./calls;
+# get-judge.sh fails unless run from the root, setup.sh and test.sh unless run from toy's
+# directory, and test.sh exits ${EXIT_TEST:-0}.
+toy_repo() {
+  mkdir -p bin repo/scripts/ci repo/challenges/toy/judge
+  cp "$CI/check-challenges.sh" "$CI/lib.sh" repo/scripts/ci/
+  touch repo/challenges/toy/challenge.toml
+  local tool calls=$PWD/calls
+  for tool in rustup cargo cb; do
+    printf '#!/bin/sh\necho "%s $*" >>"%s"\n' "$tool" "$calls" >"bin/$tool"
+  done
+  printf '#!/bin/sh\n[ -d challenges/toy ] || exit 9\necho "get-judge.sh $*" >>"%s"\n' "$calls" \
+    >repo/scripts/ci/get-judge.sh
+  printf '#!/bin/sh\n[ -f challenge.toml ] || exit 9\necho setup.sh >>"%s"\n' "$calls" \
+    >repo/challenges/toy/setup.sh
+  printf '#!/bin/sh\n[ -f challenge.toml ] || exit 9\necho test.sh >>"%s"\nexit ${EXIT_TEST:-0}\n' "$calls" \
+    >repo/challenges/toy/judge/test.sh
+  chmod +x bin/* repo/scripts/ci/get-judge.sh repo/challenges/toy/setup.sh repo/challenges/toy/judge/test.sh
+  : >calls
+}
+# check_toy: runs the script in ./repo; sets rc, output in ./out.
+check_toy() {
+  : >calls
+  set +e
+  PATH=$PWD/bin:$PATH CB_BIN=$PWD/bin/cb repo/scripts/ci/check-challenges.sh >out 2>&1
+  rc=$?
+  set -e
+}
+
+# A judge that is not Rust: its pinned binaries, setup.sh, its own test.sh, then cb preflight.
+test_check_challenges_runs_test_sh() {
+  toy_repo
+  local rc
+  check_toy
+  expect "passes (got $rc)" test "$rc" = 0
+  expect "the calls, in order, and no cargo" test "$(cat calls)" = \
+    "$(printf '%s\n' 'get-judge.sh toy' setup.sh test.sh 'cb preflight toy --out preflight-out')"
+  expect "its judge is checked" has out '^=== toy: judge$'
+  printf 'preflight = "manual"\n' >repo/challenges/toy/ci.toml
+  check_toy
+  expect "manual: passes (got $rc)" test "$rc" = 0
+  expect "manual: no cb preflight" test "$(cat calls)" = "$(printf '%s\n' 'get-judge.sh toy' setup.sh test.sh)"
+}
+
+# A judge/test.sh that is not executable counts as none.
+test_check_challenges_refuses_a_judge_with_neither() {
+  toy_repo
+  local rc
+  chmod -x repo/challenges/toy/judge/test.sh
+  check_toy
+  expect "not executable: exit 1 (got $rc)" test "$rc" = 1
+  expect "not executable: says why" has out '^::error::toy: no judge/Cargo.toml or judge/test.sh$'
+  mv repo/challenges/toy/judge/test.sh moved
+  check_toy
+  expect "neither: exit 1 (got $rc)" test "$rc" = 1
+  expect "neither: says why" has out '^::error::toy: no judge/Cargo.toml or judge/test.sh$'
+  expect "neither: nothing ran" test ! -s calls
+}
+
+test_check_challenges_fails_when_test_sh_fails() {
+  toy_repo
+  local rc
+  EXIT_TEST=1 check_toy
+  expect "exit 1 (got $rc)" test "$rc" = 1
+  expect "names the step" has out '^::error::toy: judge/test.sh failed$'
+  expect "test.sh ran" has calls '^test\.sh$'
+  expect "no cb preflight" hasnt calls '^cb preflight'
+}
+
+# With both, Cargo.toml wins.
+test_check_challenges_prefers_cargo_toml_to_test_sh() {
+  toy_repo
+  local rc
+  touch repo/challenges/toy/judge/Cargo.toml
+  check_toy
+  expect "passes (got $rc)" test "$rc" = 0
+  expect "cargo tests the judge" has calls '^cargo test '
+  expect "test.sh does not run" hasnt calls '^test\.sh$'
+  expect "nor get-judge.sh" hasnt calls '^get-judge\.sh'
+}
+
 # The legs of `--shard I/N` together check every challenge exactly once (judge and preflight),
 # and each challenge's ci.toml still applies within a leg.
 test_check_challenges_shards_cover_every_challenge_once() {
@@ -3218,7 +3300,7 @@ test_check_challenges_shards_cover_every_challenge_once() {
   here=$(for slug in $all; do
     grep -Eq '^preflight = "(rehearsal|manual)"$' "$ROOT/challenges/$slug/ci.toml" 2>/dev/null || echo "$slug"
   done | LC_ALL=C sort)
-  for n in 1 2 3 4 5 6 7 9; do
+  for n in 1 2 3 4 5 6 7 8 9; do
     : >tested
     : >preflighted
     for i in $(seq 1 "$n"); do

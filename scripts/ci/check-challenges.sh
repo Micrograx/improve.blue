@@ -3,13 +3,19 @@
 #
 #   scripts/ci/check-challenges.sh [--shard I/N]
 #
-# For each challenges/<slug>/, in judge/: `rustup toolchain install` (what rust-toolchain.toml
+# A challenge's judge is one of two kinds. With judge/Cargo.toml it is Rust (that wins when there
+# are both). With an executable judge/test.sh and no Cargo.toml it is not: from the repository
+# root, scripts/ci/get-judge.sh seeds the pinned prebuilt judge, then, from challenges/<slug>/,
+# `./setup.sh` installs its binaries and `./judge/test.sh` tests them (exit 0 passes). A judge
+# with neither fails.
+#
+# For a Rust judge, in judge/: `rustup toolchain install` (what rust-toolchain.toml
 # names), `cargo fmt --all --check`, `cargo clippy --locked --all-targets -- -D warnings`,
 # `cargo build --locked --release` and `cargo test --locked --release`, workspace-wide (the
 # harness tests run the workspace's own release uplc-judge, which only a workspace-wide build
-# makes; the explicit build makes sure it exists before any test runs). Then, from the
-# repository root, `cb preflight <slug> --out preflight-out`, unless the challenge's ci.toml says
-# that it runs elsewhere.
+# makes; the explicit build makes sure it exists before any test runs). Then, for either kind,
+# from the repository root, `cb preflight <slug> --out preflight-out`, unless the challenge's
+# ci.toml says that it runs elsewhere.
 #
 # challenges/<slug>/ci.toml is for this script alone (cb's challenge.toml refuses keys it does not
 # know). It holds comments, which say why, and one line, `preflight = "<mode>"`:
@@ -26,8 +32,8 @@
 # one per I, so together they check every challenge, a new one included, with no list to keep.
 # A leg that gets no challenge passes.
 #
-# Stops at the first failure. Needs rustup, cargo and the pinned cb (CB_BIN, or cb on PATH:
-# scripts/get-cb.sh).
+# Stops at the first failure. Needs the pinned cb (CB_BIN, or cb on PATH: scripts/get-cb.sh), for
+# a Rust judge rustup and cargo, and for another what its setup.sh and test.sh need.
 set -euo pipefail
 here=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=scripts/ci/lib.sh
@@ -106,14 +112,21 @@ for dir in challenges/*/; do
     continue
   fi
   judge=challenges/$slug/judge
-  # Every challenge so far has a Rust judge; a kit without one must change this check.
-  [ -f "$judge/Cargo.toml" ] || die "$slug: no judge/Cargo.toml"
-  echo "=== $slug: judge"
-  in_judge rustup toolchain install
-  in_judge cargo fmt --all --check
-  in_judge cargo clippy --locked --all-targets -- -D warnings
-  in_judge cargo build --locked --release
-  in_judge cargo test --locked --release
+  if [ -f "$judge/Cargo.toml" ]; then
+    echo "=== $slug: judge"
+    in_judge rustup toolchain install
+    in_judge cargo fmt --all --check
+    in_judge cargo clippy --locked --all-targets -- -D warnings
+    in_judge cargo build --locked --release
+    in_judge cargo test --locked --release
+  elif [ -f "$judge/test.sh" ] && [ -x "$judge/test.sh" ]; then
+    echo "=== $slug: judge"
+    "$here/get-judge.sh" "$slug" || die "$slug: get-judge.sh failed"
+    (cd "challenges/$slug" && ./setup.sh) || die "$slug: setup.sh failed"
+    (cd "challenges/$slug" && ./judge/test.sh) || die "$slug: judge/test.sh failed"
+  else
+    die "$slug: no judge/Cargo.toml or judge/test.sh"
+  fi
   preflight_mode "$slug"
   if [ "$mode" != ci ]; then
     case $mode in
