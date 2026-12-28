@@ -17,7 +17,9 @@ an operator spend serving them all?**
 A single wallet paying one transaction at a time was rejected. In a simulation of ADA-only wallets
 (2026-12-28, 48 scenarios, 8 payment keys), "put change in the account" cost 36.04 ADA in fees
 against a floor of 35.15, so a simple rule left at most 2.5%. About 88% of the fees were the fixed
-0.155 ADA per transaction, which only batching can reduce.
+0.155 ADA per transaction, which only batching can reduce. This says nothing about wallets with
+tokens: there the room was only bounded, loosely, at 20.4% (8 scenarios, largest-first against each
+payment's own bytes), and how much of it a strategy can reach was not measured.
 
 ## Goals, non-goals, anti-goals
 
@@ -179,7 +181,11 @@ Two authors worked separately, one on planning rules and one on search. They tun
 | Baseline, also the best simple rule | 22162 | |
 | Planning rules | 21850 | 1.4% |
 | Search | 21619 | 2.4% |
-| Lower bound (the search author's) | 19954 | 10.0% |
+| Estimated floor, not a proof | 19954 | 10.0% |
+| Lower bound | 19397 | 12.5% |
+
+The estimated floor assumes that token amounts never happen to cancel out exactly. The lower
+bound does not.
 
 Conditions 1 and 2 fail; 3 holds. On seeds 101 to 105 a plan that sees the future saved 5.0%. The
 baseline already sends the fewest transactions, and 83% of its cost is the fixed fees and the
@@ -196,12 +202,16 @@ What would give room, tried without changing the generator:
 **The generator was not changed to have more kinds, because realism does not ask for it.** In 1.9
 hours of mainnet (360 blocks, 2760 transactions, 2026-12-28), 18 owners sent at least 10
 transactions and paid at least 5 others. Their median was 5.5 policies seen in their transactions
-and 4 held; 1 of the 18 was at 40 or more seen, and 3 held (66, 149 and 377). It is one short
+and 4 held; 1 of the 18 was at 40 or more seen, and 3 held (66, 149 and at least 377). It is one short
 sample, but it does not make 40 to 120 typical.
 
-**Decision:** stop here. The aim is to optimise for most wallets, and this shows little to win there.
-A deliberately token-heavy operator can be a separate challenge. It should say that it is a hard
-case, and pass the same test on new seeds first.
+**Decision:** stop here. The aim is to optimise for most wallets, and this challenge models a busy
+operator, not a wallet. A deliberately token-heavy operator can be a separate challenge. It should
+say that it is a hard case, and pass the same test on new seeds first.
+
+**Still open: ordinary wallets with tokens.** Of 200 staking wallets picked at random from those that
+sent one or two transactions in the same window, half held no tokens, a quarter held 7 or more policies, and
+12% held 40 or more. A challenge about one wallet with tokens was not tested here.
 
 ## Approaches considered
 
