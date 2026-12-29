@@ -70,7 +70,7 @@ explain = [
   "Valgrind's Callgrind counts the instructions of both programs on the same 182 operations, drawn from a fresh seed. A count with no operations is taken off, so starting the program does not count.",
   "Before that, both programs run 229 operations, those 182 and 47 that test limits and malformed input. Every answer must match.",
   "Both are then timed without Callgrind, in mirrored blocks. The time is not ranked, but a build that is more than 8% slower than the reference is refused.",
-  "Ten scores of identical code were between 0.999896 and 1.000158, so the bar of 1% is far above the noise.",
+  "Ten scores of identical code on one runner were between 0.999896 and 1.000158. The bar for a record is 1%.",
 ]
 
 [[checks]]

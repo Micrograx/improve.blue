@@ -57,8 +57,9 @@ Every answer is evaluated while the judge counts: a `Value` with its
 bookkeeping, and everything else in full. Haskell's memory allocation and
 garbage collection are in the count too.
 
-Noise cannot win a record: ten scores of identical code were between 0.999896
-and 1.000158 ([THREAT_MODEL.md](THREAT_MODEL.md), "Does the score repeat?").
+Ten scores of identical code on one runner were between 0.999896 and 1.000158.
+One on a busy laptop was 1.0226, and that is not explained yet
+([THREAT_MODEL.md](THREAT_MODEL.md), "Does the score repeat?").
 
 ## The wall-time guard
 

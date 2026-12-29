@@ -142,6 +142,14 @@ instructions with no repetitions, 3,617 with 1, 2,826 with 20 and 1,459 with
 The largest spread the guard saw was 1.1%, and its limit is 8%. The ten scores
 are from one machine: another model of CPU may spread the times more.
 
+**Open, to be settled before launch.** Of three more scores of identical code, in
+a container on a busy laptop (Linux aarch64, 2026-12-29), one was 1.0226, which
+is over the bar. The cause is not known. One suspect is GHC's garbage collector:
+of 200 seeds, 14 have a major collection inside the 20 repetitions and 186 have
+none. Identical code had it on the same seeds in all 200, but other code
+allocates differently and might not. What such a collection costs has not been
+measured.
+
 ## What does a large outlier (+100%) trigger?
 
 A `speedup` of twice the record's is possible, if a builtin with a large share

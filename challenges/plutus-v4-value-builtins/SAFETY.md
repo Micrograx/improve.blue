@@ -58,8 +58,9 @@ Someone else's patch is code from a stranger: read it before you run it.
 
 ## Can the numbers be wrong?
 
-The score is a count of instructions, which is almost the same from run to run,
-and both builds do the same operations in the same job. A record is not taken
+The score is a count of instructions, which on the runner was almost the same
+from run to run ([THREAT_MODEL.md](THREAT_MODEL.md) has the numbers, and one
+exception that is still open), and both builds do the same operations in the same job. A record is not taken
 from a pull request: it takes two more runs on `main`, with fresh seeds, and
 both must clear the bar ([SCORING.md](SCORING.md)).
 
