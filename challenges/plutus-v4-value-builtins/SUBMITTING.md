@@ -143,11 +143,10 @@ CB_PER_BUILTIN=1 cb score plutus-v4-value-builtins
 ```
 
 The numbers are in `metrics.per_builtin` in `score.json`: `candidate_ir` is your
-count and `reference_ir` the reference's. The builtins with small counts are
-noisy: a run of unchanged code gave them a `speedup` of anything from 0.61 to
-1.17, while the score of all operations together was 0.999997. So do not trust a
-difference of less than about 150,000 instructions for one builtin. One whose
-count is lost in the noise is left out.
+count and `reference_ir` the reference's. In a run of unchanged code the two
+differed by up to 7,000 instructions, so do not trust a smaller difference for
+one builtin. That matters for the builtins with small counts, such as
+`assetCount`.
 
 `cb score` on your own machine compiles and runs the code as you, outside the
 sandboxes that CI has. With `--against-record` that includes the record's code,

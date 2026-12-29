@@ -68,6 +68,7 @@ judge_note = "The judge checks the source policy, compiles plutus-core and its o
 formula = "speedup = reference instructions ÷ your instructions, for the same 182 operations"
 explain = [
   "Valgrind's Callgrind counts the instructions of both programs on the same 182 operations, drawn from a fresh seed. A count with no operations is taken off, so starting the program does not count.",
+  "Allocating memory is counted, garbage collection is not: one collection is worth 7 to 11% of the count, and whether one falls into it is chance. The counted runs have enough memory to need none.",
   "Before that, both programs run 229 operations, those 182 and 47 that test limits and malformed input. Every answer must match.",
   "Both are then timed without Callgrind, in mirrored blocks. The time is not ranked, but a build that is more than 8% slower than the reference is refused.",
   "Ten scores of identical code on one runner were between 0.999896 and 1.000158. The bar for a record is 1%.",
@@ -132,6 +133,20 @@ note = "For 20 repetitions of the 182 operations."
 key = "reference_instructions"
 label = "Reference, instructions"
 unit = "instructions"
+better = "lower"
+note = "The upstream code in the same run."
+
+[[metrics]]
+key = "allocated"
+label = "Your allocation"
+unit = "bytes"
+better = "lower"
+note = "Memory allocated by the counted operations. Shown, never ranked."
+
+[[metrics]]
+key = "reference_allocated"
+label = "Reference, allocation"
+unit = "bytes"
 better = "lower"
 note = "The upstream code in the same run."
 

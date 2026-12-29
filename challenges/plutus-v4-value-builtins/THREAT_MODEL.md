@@ -84,6 +84,13 @@ trust model that all challenges share.
 - **Costs that Callgrind does not see.** An instruction that misses the cache
   counts as one that hits it. The wall-time guard sees such a loss only when it
   is over 8%.
+- **Garbage.** Collections are not in the count, for the reason below ("Does the
+  score repeat?"). Allocating is, and so is writing what is allocated. So code
+  that saves instructions by making more garbage gains more in the score than it
+  would in real use. The timed runs have collections in them, but the guard
+  compares with the reference, not with the record, and refuses only above 8%.
+  The score shows what both builds allocate (`allocated`,
+  `reference_allocated`), and review looks at it.
 - **A hole in GHC or in the source policy.** Then the submission is a program
   that runs in the sandboxes, and could print a false count there. That gives a
   false claim, or a false record until someone reads the code, and no secret:
@@ -117,7 +124,8 @@ two protocol versions, and are context, not a goal in this score's unit.
 ## Does the score repeat?
 
 Ten scores of identical code, each with a fresh seed, one after the other on one
-GitHub runner (Intel Xeon 6975P-C, 4 CPUs, 2026-12-29). The true answer is 1:
+GitHub runner (Intel Xeon 6975P-C, 4 CPUs, 2026-12-29), with the 4 MB allocation
+area described below. The true answer is 1:
 
 | # | `speedup` | `wall_speedup` | spread of times, yours / reference | between blocks | guard | tries | seconds |
 |---|---|---|---|---|---|---|---|
@@ -142,13 +150,22 @@ instructions with no repetitions, 3,617 with 1, 2,826 with 20 and 1,459 with
 The largest spread the guard saw was 1.1%, and its limit is 8%. The ten scores
 are from one machine: another model of CPU may spread the times more.
 
-**Open, to be settled before launch.** Of three more scores of identical code, in
-a container on a busy laptop (Linux aarch64, 2026-12-29), one was 1.0226, which
-is over the bar. The cause is not known. One suspect is GHC's garbage collector:
-of 200 seeds, 14 have a major collection inside the 20 repetitions and 186 have
-none. Identical code had it on the same seeds in all 200, but other code
-allocates differently and might not. What such a collection costs has not been
-measured.
+**Garbage collection.** Those ten scores were made with GHC's own allocation
+area of 4 MB, and could not show one thing. On the same runner, with seeds 0 to
+39 and 106 and identical code, 3 of 41 seeds had a major collection in the
+counted part. Both builds had it on the same seeds, so all 41 scores were between
+0.999874 and 1.000148. But one such collection was 4.18 to 4.20 million
+instructions, of a count of 38 to 63 million: 7 to 11%. Code that allocates a
+little more or less can move one into the counted part or out of it, and would
+win or lose that by chance. A minor collection was 0.02 to 0.06 million.
+
+So the counted runs now have an area of 256 MB, and no collection falls in the
+counted part. Over the 41 seeds the 20 repetitions allocate 16.7 to 23.8 MB; three
+times the most is still 68 MiB. The timed runs keep GHC's own setting.
+
+One score of identical code is not explained. It was 1.0226, with the 4 MB area,
+in a container on a busy laptop that also slept during the run (Linux aarch64,
+2026-12-29). The difference was less than one major collection.
 
 ## What does a large outlier (+100%) trigger?
 

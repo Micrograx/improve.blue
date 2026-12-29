@@ -121,9 +121,8 @@ To see which builtins your change helps, and which it hurts:
 CB_PER_BUILTIN=1 cb score plutus-v4-value-builtins
 ```
 
-`metrics.per_builtin` then has the instructions of each one. Those counts are
-noisier than the score: do not trust a difference of less than about 150,000
-instructions for one builtin.
+`metrics.per_builtin` then has the instructions of each one. Do not trust
+a difference of less than about 7,000 instructions for one builtin.
 
 Before you suggest submitting, bring the record up to date and compare with it
 (`upstream` is this repository; in a clone of it, use `origin`). Tell your

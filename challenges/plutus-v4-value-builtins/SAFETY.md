@@ -58,11 +58,12 @@ Someone else's patch is code from a stranger: read it before you run it.
 
 ## Can the numbers be wrong?
 
-The score is a count of instructions, which on the runner was almost the same
-from run to run ([THREAT_MODEL.md](THREAT_MODEL.md) has the numbers, and one
-exception that is still open), and both builds do the same operations in the same job. A record is not taken
-from a pull request: it takes two more runs on `main`, with fresh seeds, and
-both must clear the bar ([SCORING.md](SCORING.md)).
+The score is a count of instructions, and both builds do the same operations in
+the same job. On the runner, scores of identical code differed by at most 0.016%
+([THREAT_MODEL.md](THREAT_MODEL.md)). Garbage collection is kept out of the
+count, because whether one falls into it is chance. A record is not taken from a
+pull request: it takes two more runs on `main`, with fresh seeds, and both must
+clear the bar ([SCORING.md](SCORING.md)).
 
 ## Reporting a problem
 

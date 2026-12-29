@@ -54,11 +54,20 @@ instructions = Ir(20 repetitions) - Ir(0 repetitions)
 ```
 
 Every answer is evaluated while the judge counts: a `Value` with its
-bookkeeping, and everything else in full. Haskell's memory allocation and
-garbage collection are in the count too.
+bookkeeping, and everything else in full.
 
-Ten scores of identical code on one runner were between 0.999896 and 1.000158.
-One on a busy laptop was 1.0226, and that is not explained yet
+**Allocating memory is in the count. Garbage collection is not.** The counted
+runs have an allocation area of 256 MB (GHC's `-A256m`), and the counted part
+starts right after a collection. The reference allocates about 20 MB there, so
+no collection falls inside it. With GHC's own setting, 4 MB, a major collection
+would fall inside it on some seeds and not on others. One costs 7 to 11% of the
+count, so it would decide more than your code does. If your build allocates more
+than about 13 times what the reference does, collections happen again, and count.
+
+`allocated` and `reference_allocated` show the bytes that both builds allocate
+in the counted part. They rank nothing, but review looks at them.
+
+Ten scores of identical code on one runner were between 0.999896 and 1.000158
 ([THREAT_MODEL.md](THREAT_MODEL.md), "Does the score repeat?").
 
 ## The wall-time guard
@@ -74,6 +83,9 @@ clearly slower is refused.
 - If the times of one build, or the blocks, differ by more than 8%, the
   measurement is unstable. The judge tries up to 3 times and takes the first
   stable one.
+- These runs use GHC's own memory settings, so garbage collection is in the
+  time. A build that makes much more garbage is refused only if that makes it
+  more than 8% slower than the reference.
 
 | `guard` | Means | Result |
 |---|---|---|
@@ -119,6 +131,8 @@ Checked in this order:
 ## Shown, never ranked
 
 - `instructions` and `reference_instructions`: the two counts.
+- `allocated` and `reference_allocated`: the bytes that the counted operations
+  allocate.
 - `wall_speedup`, and what the guard saw: `wall_rel_mad_candidate`,
   `wall_rel_mad_reference` (how far each build's times spread),
   `wall_cross_block` (how far the blocks differ), `wall_attempts` and `guard`.
