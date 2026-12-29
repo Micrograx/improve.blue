@@ -34,7 +34,10 @@ trust model that all challenges share.
     spread over the 20 repetitions. This is a known limit. It can hold a table
     that is the same for every seed. It can hold no answer: every policy, token
     and amount is drawn after the build. A lazy table could remember what it was
-    asked, but each repetition reads Data with other amounts.
+    asked, but no repetition asks what another did: the seed gives each of them
+    other names, in another order, with other amounts and array places. Only
+    sizes, the contents of the arrays and a few small numbers stay.
+    Such a table was built, and costs more than it saves.
 - Reading the reference or the grader from the submission: the reference is
   another program, run in another process. The source policy leaves the two
   files no way to read a file, so they cannot open it, the workload file or
@@ -77,6 +80,12 @@ trust model that all challenges share.
   `preflight/broken/` prove that verify refuses a wrong count of negative
   amounts, a decoder that accepts malformed Data, a union that returns nothing,
   and work left unevaluated behind an `NFData` instance that does nothing.
+- **Answers that are right only where someone looks.** All 20 repetitions that
+  are counted are compared, by verify, and by the score on the very file that it
+  counts. That is a run of its own, and the candidate cannot tell it from the
+  counted one: its two files are pure code, with no way to read the arguments,
+  the clock or the memory of the process, or to keep a state. They get the same
+  calls with the same arguments in both runs, so they give the same answers.
 - **An instance that lies.** The walk through the heap is the judge's own code.
   It does not use the candidate's `NFData`, `Eq` or `Show`.
 - **Fewer instructions but slower code.** The wall-time guard refuses a build
@@ -86,16 +95,11 @@ trust model that all challenges share.
 
 - **A constant that is worth its cost only 20 times over.** See above. A table of
   that kind must be useful for any input, and review asks what it is for.
-- **Repetitions that are nearly alike.** Only the amounts differ between them,
-  not the policies, the tokens or the order. Something that depended on those
-  alone could be remembered. To find it again, code has to read them, which is
-  most of what the builtins do with them.
-- **A wrong answer that no operation draws.** Both programs are compared on 232
-  operations a run, with inputs made in three ways, not proved equal. Verify
-  runs the first of the 20 repetitions, and not the other 19, whose amounts are
-  up to 19 larger. There is no second, larger set of cases: verify already
-  compares with upstream's code on every case. Before a record is proposed
-  upstream, plutus's own property tests should be run on it.
+- **A wrong answer that no operation draws.** Both programs are compared on 226
+  operations a run, with inputs made in three ways, not proved equal. There is
+  no second, larger set of cases: verify already compares with upstream's code
+  on every case. Before a record is proposed upstream, plutus's own property
+  tests should be run on it.
 - **Code fitted to the workload.** The mix of operations and the sizes are
   public. A change can help this mix and not help scripts in general. Review
   reads for code that recognises the workload; the rest is a limit of any
@@ -147,8 +151,8 @@ runner's own are still to come.** Until then they are from one container on a
 laptop (Linux aarch64, 4 CPUs, 2026-12-29), to be replaced before the challenge
 opens.
 
-**The count.** Two builds of the same code scored 1.000000 on each of 41
-seeds. The reference's count was 88 to 110 million instructions, by the seed.
+**The count.** Two builds of the same code scored 1.000000 on each of 41 seeds.
+The reference's count was 99 to 125 million instructions, by the seed.
 
 **Garbage collection.** With GHC's own allocation area of 4 MB, a major
 collection falls into the counted part on some seeds and not on others. That
@@ -157,13 +161,13 @@ happened on 3 of 41 seeds, and one collection was 4.18 to 4.20 million
 instructions, more than the bar is worth. Code that allocates a little more or
 less can move one into the counted part or out of it, and would win or lose
 that by chance. So the counted runs have an area of 256 MB. The reference
-allocates 27 to 33 MB in the counted part, and none of the 41 seeds had a
+allocates 29 to 37 MB in the counted part, and none of the 41 seeds had a
 collection there. The timed runs keep GHC's own setting.
 
 **The time.** In ten full scores of identical code, `wall_speedup` was between
-0.972 and 1.044. Eight settled at the first attempt, one at the second, and
-one not at all: it ended as `unstable`. The laptop had other work, so this
-says little about a runner. A score took 16 to 35 seconds.
+0.984 and 1.031. Eight settled at the first attempt and two at the second. With
+an earlier workload one of ten ended as `unstable`. The laptop had other work,
+so this says little about a runner. A score took 23 to 36 seconds.
 
 ## What does a large outlier (+100%) trigger?
 

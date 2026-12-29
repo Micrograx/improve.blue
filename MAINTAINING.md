@@ -462,7 +462,7 @@ is shared, or still written for one challenge:
   plutus-v4-value-builtins fits them too, from one runner (Intel Xeon
   6975P-C, 4 cores, 2026-12-29): its toolchain built from source in 12.3
   min; a candidate that recompiles 159 modules, 69 s; verify 1.3 s; bench 16
-  s. (The workload has changed since: a bench takes 16 to 35 s on a laptop,
+  s. (The workload has changed since: a bench takes 23 to 36 s on a laptop,
   and is not measured on a runner yet.) So Submission's score job takes an
   estimated 3 min with a pinned toolchain (its download and unpacking, about
   a minute, are a guess) and 15 without, of 45; Accept's, which builds and

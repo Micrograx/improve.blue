@@ -214,12 +214,12 @@ stops if you already have a `work/plutus-v4-value-builtins/`, as you do after
 - **At the build:** code that GHC 9.6.7 does not compile, and code that takes
   it more than 15 minutes. `reason` is GHC's first error, or
   `the candidate did not compile within 15 minutes`.
-- **At verify:** an answer that differs from the reference's on any of the 232
-  operations; an operation that fails where the reference's succeeds, or the
-  other way round; a `Value` whose bookkeeping does not match its contents,
-  whether it is an answer or made by `pack` or `insertCoin` for an operation; more
-  unevaluated parts than the reference's in either; a crash; a run of more than
-  120 seconds.
+- **At verify:** an answer that differs from the reference's on any of the 226
+  operations, in any repetition; an operation that fails where the reference's
+  succeeds, or the other way round; a `Value` whose bookkeeping does not match
+  its contents, whether it is an answer or made by `pack` or `insertCoin` for an
+  operation; more unevaluated parts than the reference's in either; a crash; a
+  run of more than 120 seconds.
 - **At the score:** a guard of `regressed` (your build is more than 8% slower
   in wall time); a crash; a run of more than 300 seconds under Callgrind or 15
   seconds without it.

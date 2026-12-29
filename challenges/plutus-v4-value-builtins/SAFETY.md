@@ -9,16 +9,18 @@ second promise rests on the source policy and the sandboxes, below.
 
 ## Can a wrong builtin win?
 
-Every run draws a fresh seed, after your code is compiled, and makes 232
+Every run draws a fresh seed, after your code is compiled, and makes 226
 operations from it. The upstream code and yours each run all of them, and must
 agree on every one, those in the middle of a chain too. They do it three times:
 as in the score, where operations take the results of others; then with the same
 Values made in one step by `pack`; and then with the same Values made by
-`insertCoin`, one entry at a time.
+`insertCoin`, one entry at a time. The score counts 20 repetitions of the scored
+operations, each with names and amounts of its own. So both also run the other
+19, and must agree on those too.
 
 | Group | Operations | Catches |
 |---|---|---|
-| The scored operations | 185 | a wrong answer in ordinary use: every builtin, on small, medium and large inputs |
+| The scored operations | 179 | a wrong answer in ordinary use: every builtin, on small, medium and large inputs |
 | Malformed Data | 11 | `unValueData` that takes what it must refuse: keys out of order or repeated, an empty policy, a zero or oversized amount, a key over 32 bytes, the wrong kind of Data |
 | Amounts and keys at their limits | 13 | a missing check for amounts outside signed 128 bits, keys over 32 bytes, or negative amounts in `valueContains` |
 | Policy filters | 8 | an empty filter mistaken for one that names lovelace, and lists of 256 (allowed) and 257 (refused) policies |

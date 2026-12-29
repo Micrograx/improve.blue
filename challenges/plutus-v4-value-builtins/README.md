@@ -75,9 +75,10 @@ The inside of the `Value` type is not exported, so you may change it.
 3. **Build** (`build.sh`). It compiles plutus-core and the harness with your
    two files, with no network. GHC has 15 minutes.
 4. **Verify** (`verifier/run`). The reference and your build each run the same
-   232 operations, drawn from a fresh seed, on inputs made in three ways. Every
-   answer must match, and must be fully evaluated ([SAFETY.md](SAFETY.md)).
-5. **Score** (`bench/run`). Callgrind counts the instructions of 185 of those
+   226 operations, drawn from a fresh seed, on inputs made in three ways, and
+   179 of them 19 times more, with other names and amounts. Every answer must
+   match, and must be fully evaluated ([SAFETY.md](SAFETY.md)).
+5. **Score** (`bench/run`). Callgrind counts the instructions of those 179
    operations, for both builds. They form chains: each works on the results of
    others, and all that your code does is counted. Then both are timed, as a guard
    ([SCORING.md](SCORING.md)).

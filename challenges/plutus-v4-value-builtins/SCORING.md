@@ -11,7 +11,7 @@ The baseline scores about 1.0, because it is the reference's own code.
 
 ## The workload
 
-Each score draws a fresh seed and makes 185 operations from it:
+Each score draws a fresh seed and makes 179 operations from it:
 
 | Operations | Count |
 |---|---|
@@ -19,8 +19,8 @@ Each score draws a fresh seed and makes 185 operations from it:
 | `unionValue` | 20 |
 | `unValueData` | 17 |
 | `scaleValue` | 16 |
-| `keepPolicies` | 16 |
-| `dropPolicies` | 16 |
+| `keepPolicies` | 13 |
+| `dropPolicies` | 13 |
 | `lookupCoin` | 16 |
 | `valueContains` | 8 |
 | `policies` | 8 |
@@ -40,6 +40,10 @@ is filtered, the rest is scaled, a coin goes in, and then something reads it.
   like a wallet's, with lovelace and 4 to 48 other policies. Two have 128
   policies with 2 tokens each. Their sum has 256, and filters make Values of 32
   and of 8 policies from them.
+- **Policy filters** name 1 to 12 policies, and one of each kind names 100: the
+  one for `keepPolicies` ends with repeats, and the one for `dropPolicies`
+  begins with policies that the Value does not have. The Plutus benchmarks price
+  the two on such lists, of up to 256 policies.
 - **Arrays** have 256 byte strings of 16 bytes. `multiIndexArray` reads 4 to
   512 of them at a time.
 - **No question comes twice.** No operation runs again on operands with the same
@@ -52,7 +56,7 @@ more than one that needs few. `CB_PER_BUILTIN=1` shows the split
 ## Counting
 
 Valgrind's Callgrind counts the instructions of a whole run of the program
-(`Ir`). The judge runs each program twice: with 20 repetitions of the 185
+(`Ir`). The judge runs each program twice: with 20 repetitions of the 179
 operations, and with none.
 
 ```text
@@ -65,8 +69,11 @@ does in a repetition is in your count, in whichever function it does it.
 
 - You may keep something in a `Value` that helps later operations on it. You pay
   for making it and for carrying it along, and save where it is used.
-- What one repetition leaves behind helps no other: each starts from Data with
-  other amounts, and takes none of the earlier results.
+- What one repetition leaves behind helps no other. Each has policies, token
+  names, amounts and array places of its own, in another order, and takes none
+  of the earlier results. The sizes are the same.
+- The judge also compares the answers of all 20 repetitions with the reference's,
+  in a run that is not counted. One wrong answer, and there is no score.
 - `pack` is no builtin, and no scored `Value` is made by it.
 
 **Every result is evaluated in full before anything reads it.** The judge's own
@@ -74,11 +81,11 @@ code does that, in the same way for both builds, and inside the count: it reads
 a `Value`'s bookkeeping and then walks through all that `unpack` returns. So
 work that you put off is still counted, and a `Value` that is not kept as the
 map that `unpack` returns pays for turning into one after every operation. The
-walk is about 12% of the reference's count.
+walk is about 11% of the reference's count.
 
 **Allocating memory is in the count. Garbage collection is not.** The counted
 runs have an allocation area of 256 MB (GHC's `-A256m`), and the counted part
-starts right after a collection. The reference allocates 27 to 33 MB there, so
+starts right after a collection. The reference allocates 29 to 37 MB there, so
 no collection falls inside it. With GHC's own setting, 4 MB, a major
 collection would fall inside it on some seeds and not on others, and would
 decide more than your code does. If your build allocates more than seven times
@@ -99,7 +106,7 @@ clearly slower is refused.
 
 - After one run of each to warm up, it makes 4 blocks of 4 runs. Each block has
   two runs of the reference and two of yours, in mirrored order.
-- One run does the 185 operations 600 times.
+- One run does the 179 operations 600 times.
 - `wall_speedup` is the geometric mean of the blocks' ratios.
 - If the times of one build, or the blocks, differ by more than 8%, the
   measurement is unstable. The judge tries up to 3 times and takes the first

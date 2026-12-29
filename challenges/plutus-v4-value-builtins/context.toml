@@ -11,7 +11,7 @@ cautions = [
   "The score is not a price. What a builtin costs on chain comes from Plutus's own benchmarks and cost models, and changes only with a protocol update.",
   "The mix of operations is the challenge's choice. A record can be faster on this mix and gain less in a script that uses one builtin only.",
   "Instructions are counted, not time. A build that takes more than 8% more time than the reference is refused, but smaller losses are not seen.",
-  "Records are compared with the upstream code on 232 operations a run, not proved equal to it. Run plutus's own tests before proposing one upstream.",
+  "Records are compared with the upstream code on 226 operations a run, not proved equal to it. Run plutus's own tests before proposing one upstream.",
 ]
 
 sources = [
@@ -65,19 +65,19 @@ links = [
 judge_note = "The judge checks the source policy, compiles plutus-core and its own harness with the patched files, with no network, and runs that program beside one built from the unchanged upstream code. Both get the same operations, drawn from a seed that is chosen after the build."
 
 [scoring]
-formula = "speedup = reference instructions ÷ your instructions, for the same 185 operations"
+formula = "speedup = reference instructions ÷ your instructions, for the same 179 operations"
 explain = [
-  "Valgrind's Callgrind counts the instructions of both programs on the same 185 operations, drawn from a fresh seed. They form chains, as in a script: unValueData makes the first Values, and every other one is the result of an operation before it.",
-  "All that the code does for them is counted, and no operation is asked twice on the same contents. Work that is moved from one function to another is still paid for.",
+  "Valgrind's Callgrind counts the instructions of both programs on the same 179 operations, drawn from a fresh seed. They form chains, as in a script: unValueData makes the first Values, and every other one is the result of an operation before it.",
+  "All that the code does for them is counted, and no operation is asked twice on the same contents, in one repetition or in another. Work that is moved from one function to another is still paid for.",
   "Allocating memory is counted, garbage collection is not: whether a collection falls into the count is chance, and one is worth more than the bar. The counted runs have enough memory to need none.",
-  "Before that, both programs run 232 operations, those 185 and 47 that test limits and malformed input. They do so three times, with inputs made in three ways. Every answer must match.",
+  "Before that, both programs run 226 operations, those 179 and 47 that test limits and malformed input. They do so three times, with inputs made in three ways, and the 179 another 19 times with other names and amounts, as they are counted. Every answer must match.",
   "Both are then timed without Callgrind, in mirrored blocks. The time is not ranked, but a build that is more than 8% slower than the reference is refused.",
   "Two builds of the same code scored 1.000000 on each of 41 seeds on a laptop; the numbers of the official runner are still to come. The bar for a record is 1%.",
 ]
 
 [[checks]]
 group = "Change a Value"
-cases = 96
+cases = 90
 catches = "wrong answers of insertCoin, unionValue, scaleValue, keepPolicies and dropPolicies, on 1 to 256 policies"
 
 [[checks]]
@@ -128,7 +128,7 @@ key = "instructions"
 label = "Your instructions"
 unit = "instructions"
 better = "lower"
-note = "For 20 repetitions of the 185 operations."
+note = "For 20 repetitions of the 179 operations."
 
 [[metrics]]
 key = "reference_instructions"
