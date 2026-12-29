@@ -12,7 +12,7 @@
 --   harness digest WORKLOAD                 one line per op: "ok <hex>" | "err" | "inv-fail <msg>" | "exc"
 --   harness nf     WORKLOAD                 one line per op: "nf <thunks> <funs>" | "nf budget" | "err" | "exc"
 --   harness bench  WORKLOAD REPS [BUILTIN]  runs the ops REPS times and prints nothing (0 = load only),
---                                           with other amounts each time ('programs');
+--                                           with other names and amounts each time;
 --                                           with BUILTIN, each op of that name twice, to see what they cost
 --   harness time   WORKLOAD REPS            as bench; prints the seconds that the ops took
 --
@@ -20,9 +20,10 @@
 -- first Values come from unValueData. So all that a candidate's code does in bench
 -- and time is an op of the workload, or evaluates the result of one.
 --
--- digest and nf go through the ops three times: as bench does, and then with every
--- Value that an op takes made from its entries, in one step ('inBulk') and by
--- insertCoin, one entry after another ('byCoins'). They look at those Values too.
+-- digest and nf go through the ops of every repetition that bench has, as it does.
+-- After the first they go through its ops twice more, with every Value that an op
+-- takes made from its entries, in one step ('inBulk') and by insertCoin, one entry
+-- after another ('byCoins'). They look at those Values too.
 module Main (main) where
 
 import qualified Codec.Serialise as CBOR
@@ -51,7 +52,6 @@ import HeapWalk (unevaluated)
 import qualified PlutusCore.Arrays as Arrays
 import PlutusCore.Builtin (BuiltinResult (..))
 import PlutusCore.Data (Data)
-import qualified PlutusCore.Data as Data
 import qualified PlutusCore.Flat as Flat
 import qualified PlutusCore.Value as Value
 import Workload (Entries, Op (..), Operand (..), loadWorkload, opName)
@@ -225,10 +225,11 @@ digestOut = \case
 -- | An op's Value, and its entries if it was made from them.
 type Input = (Maybe Entries, Value.Value)
 
--- | Goes through the ops as bench does, and then once for each way to make a Value
--- from its entries. @run@ gives the line for an op, and its result.
-runOps :: (Op Input -> IO (String, Maybe OpOut)) -> [Op Operand] -> IO ()
-runOps run ops = do
+-- | Goes through the ops of each repetition as bench does. For the first it does so
+-- twice more, once for each way to make a Value from its entries. @run@ gives the
+-- line for an op, and its result.
+runOps :: (Op Input -> IO (String, Maybe OpOut)) -> [[Op Operand]] -> IO ()
+runOps run each = forM_ (zip (True : repeat False) each) $ \(first, ops) -> do
   results <- MVector.new (length ops)
   let made make es = (,) (Just es) <$> evaluate (make es)
       chained = \case
@@ -242,7 +243,7 @@ runOps run ops = do
           Left e -> putStrLn (const "exc" (e :: SomeException))
           Right (line, out) -> putStrLn line >> for_ out (after i)
   pass chained (keep results)
-  forM_ [inBulk, byCoins] $ \make -> pass (remade make) (\_ _ -> pure ())
+  when first $ forM_ [inBulk, byCoins] $ \make -> pass (remade make) (\_ _ -> pure ())
 
 digest :: Op Input -> IO (String, Maybe OpOut)
 digest op = case [why | (Just es, v) <- toList op, why <- inputFault es v] of
@@ -284,30 +285,12 @@ runOp op = case evalOp op of
 -- | An op of the program, with its place, and whether it is to run twice.
 data Step = Step !Int !Bool !(Op Operand)
 
--- | The program for each of 'variants' repetitions. The amounts that unValueData
--- reads differ, so no repetition asks what another one did, and an answer that a
--- candidate has kept (a lazy top-level constant can) serves none of them.
--- They are all made before the clock, whatever the number of repetitions.
-programs :: (String -> Bool) -> [Op Operand] -> [[Step]]
-programs twice ops =
-  [ [Step i again (vary op) | (i, again, op) <- named]
-  | r <- [0 .. variants - 1]
-  , let vary = \case
-          OpUnValueData d -> OpUnValueData (further r d)
-          op -> op
-  ]
-  where
-    named = zip3 [0 ..] (map (twice . opName) ops) ops
-
-variants :: Integer
-variants = 20
-
--- | The Data of a Value with every amount @r@ further from zero.
-further :: Integer -> Data -> Data
-further r = \case
-  Data.Map kvs -> Data.Map (fmap (further r) <$> kvs)
-  Data.I q -> Data.I (q + signum q * r)
-  d -> d
+-- | The program of each repetition. Their names and amounts differ
+-- ('loadWorkload'), so no repetition asks what another one did, and an answer that
+-- a candidate has kept (a lazy top-level constant can) serves none of them. They
+-- are all made before the clock, whatever the number of repetitions.
+programs :: (String -> Bool) -> [[Op Operand]] -> [[Step]]
+programs twice = map (zipWith (\i op -> Step i (twice (opName op)) op) [0 ..])
 
 -- | All the ops, @reps@ times. No repetition sees a result of another one.
 runBench :: [[Step]] -> Int -> IO ()
@@ -345,5 +328,5 @@ main =
   where
     load path twice = do
       each <- programs twice <$> loadWorkload path
-      sequence_ [evaluate (rnf [d | OpUnValueData d <- [op]]) | program <- each, Step _ _ op <- program]
+      sequence_ [evaluate step | program <- each, step <- program]
       each <$ performMajorGC

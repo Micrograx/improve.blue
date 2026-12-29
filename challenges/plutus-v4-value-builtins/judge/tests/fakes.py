@@ -20,8 +20,14 @@ CHALLENGE = pathlib.Path(__file__).resolve().parents[2]
 
 HARNESS = r"""#!/bin/sh
 behaviour='@BEHAVIOUR@'
-# lines SCORED PACK COINS: one of them for each op, in each of the three passes
-lines() { for l in "$1" "$2" "$3"; do grep '^OP ' "$workload" | sed "s/.*/$l/"; done; }
+# lines SCORED PACK COINS [LAST]: one of them for each op, in each of the three passes,
+# and then SCORED for each scored op in each other repetition, or LAST in the last one
+lines() {
+    for l in "$1" "$2" "$3"; do grep '^OP ' "$workload" | sed "s/.*/$l/"; done
+    awk -v other="$1" -v last="${4:-$1}" '
+        /^NAMES / { n++ } /^ONCE$/ { exit } /^OP / { ops++ }
+        END { while (n--) for (i = 0; i < ops; i++) print n ? other : last }' "$workload"
+}
 workload=$2
 if [ -n "${UNDER_CALLGRIND:-}" ]; then
     case $behaviour in
@@ -50,10 +56,12 @@ time:time-prints-*) printf -- "${behaviour#time-prints-}\\n" ;;
 digest:wrong-digest) lines "ok 00" "ok 00" "ok 00" ;;
 digest:wrong-digest-by-pack) lines "ok aa" "ok 00" "ok aa" ;;
 digest:wrong-digest-by-insertCoin) lines "ok aa" "ok aa" "ok 00" ;;
+digest:wrong-digest-at-the-end) lines "ok aa" "ok aa" "ok aa" "ok 00" ;;
 digest:*) lines "ok aa" "ok aa" "ok aa" ;;
 nf:lazy) lines "nf 3 0" "nf 3 0" "nf 3 0" ;;
 nf:lazy-by-pack) lines "nf 0 0" "nf 3 0" "nf 0 0" ;;
 nf:lazy-by-insertCoin) lines "nf 0 0" "nf 0 0" "nf 3 0" ;;
+nf:lazy-at-the-end) lines "nf 0 0" "nf 0 0" "nf 0 0" "nf 3 0" ;;
 nf:*) lines "nf 0 0" "nf 0 0" "nf 0 0" ;;
 time:*) echo 0.25 ;;
 esac

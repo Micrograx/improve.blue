@@ -63,6 +63,13 @@ class Verify(unittest.TestCase):
                     self.assertEqual((code, out["ok"]), (1, False), out)
                     self.assertIn(f"on Values by {way}", out["detail"])
 
+    def test_every_repetition_is_compared(self) -> None:
+        for behaviour in ("wrong-digest-at-the-end", "lazy-at-the-end"):
+            with self.subTest(behaviour), fakes.installed(judge, candidate=behaviour):
+                code, out = fakes.run(judge, "verify")
+                self.assertEqual((code, out["ok"]), (1, False), out)
+                self.assertIn(f"in repetition {judge.CALLGRIND_REPS}", out["detail"])
+
     def test_no_seed_and_no_binary_are_infra(self) -> None:
         with fakes.installed(judge):
             with mock.patch.dict(os.environ):
@@ -129,6 +136,15 @@ class Score(Outcome):
             code, out = fakes.run(judge, "score")
         self.assertEqual((code, out["metrics"]["allocated"]), (0, 7000), out)
 
+    def test_the_answers_of_the_file_that_is_counted_are_compared(self) -> None:
+        with fakes.installed(judge, candidate="wrong-digest-at-the-end"), fakes.recorded(judge) as seen:
+            self.assertIn(f"in repetition {judge.CALLGRIND_REPS}", self.assert_refused("score"))
+        self.assertEqual({c[1] for c in seen}, {"digest"})
+        with fakes.installed(judge), fakes.recorded(judge) as seen:
+            fakes.run(judge, "score")
+        files = {c[c.index("bench") + 1] if "bench" in c else c[2] for c in seen}
+        self.assertEqual(len(files), 1, files)
+
     def test_a_candidate_that_does_no_counted_work_is_refused(self) -> None:
         with fakes.installed(judge, candidate="no-work"):
             self.assert_refused("score")
@@ -140,11 +156,11 @@ class Fault(Outcome):
     """A failure or a hang is the candidate's (refused) or the reference's (infra)."""
 
     # What misbehaves: the behaviour, the command that meets it, by which
-    # program it runs, and the seconds that the judge gives one such run.
+    # program it runs, and the seconds that the judge gives such runs.
     HANGS = (
-        ("digest-hangs", "verify", "binary", 120),
-        ("callgrind-hangs", "score", "valgrind", 300),
-        ("time-hangs", "score", "binary", 15),
+        ("digest-hangs", "verify", "binary", {120}),
+        ("callgrind-hangs", "score", "valgrind", {300}),
+        ("time-hangs", "score", "binary", {120, 15}),  # the answers first
     )
     FAILURES = (("digest-fails", "verify"), ("callgrind-fails", "score"), ("time-fails", "score"))
 
@@ -165,18 +181,18 @@ class Fault(Outcome):
             self.assertIn("no total", self.assert_infra("score"))
 
     def test_candidate_hang_is_a_refusal(self) -> None:
-        for behaviour, command, program, limit in self.HANGS:
+        for behaviour, command, program, limits in self.HANGS:
             with self.subTest(behaviour), fakes.installed(judge, candidate=behaviour):
                 with fakes.impatient(judge, "candidate", program) as given:
                     self.assert_refused(command)
-                self.assertEqual({*given}, {limit})
+                self.assertEqual({*given}, limits)
 
     def test_reference_hang_is_infra(self) -> None:
-        for behaviour, command, program, limit in self.HANGS:
+        for behaviour, command, program, limits in self.HANGS:
             with self.subTest(behaviour), fakes.installed(judge, reference=behaviour):
                 with fakes.impatient(judge, "reference", program) as given:
                     self.assert_infra(command)
-                self.assertEqual({*given}, {limit})
+                self.assertEqual({*given}, limits)
 
     def test_a_time_that_is_none_is_a_fault_of_who_reports_it(self) -> None:
         for times in ("", "1 1", "soon", "0", "-0.1", "nan", "inf", r"1 \377"):
@@ -260,7 +276,8 @@ class Workload(unittest.TestCase):
             kinds.add(tuple(sorted(kind for kind, _ in scored["ops"])))
             whole = judge.generate_workload(seed, include_adversarial=True)
             self.assertEqual(whole["ops"][: len(scored["ops"])], scored["ops"])
-            self.assertEqual((len(scored["ops"]), len(whole["ops"])), (185, 232))
+            self.assertEqual((len(scored["ops"]), len(whole["ops"])), (179, 226))
+            self.assertEqual(whole["names"], scored["names"])
         self.assertEqual(len(kinds), 1)
 
     def test_every_scored_value_is_the_result_of_an_earlier_operation(self) -> None:
@@ -291,6 +308,24 @@ class Workload(unittest.TestCase):
             self.assertIsNone(program.ask(*question), question)
         self.assertIsNotNone(program.ask("valueData", both))
         self.assertEqual(program.contents[program.ask("scaleValue", 0, a)], {})
+
+    def test_every_counted_repetition_has_names_of_its_own(self) -> None:
+        self.assertEqual(judge.REPETITIONS, judge.CALLGRIND_REPS)
+        one, two = (judge.generate_workload(s, include_adversarial=False)["names"] for s in (1, 2))
+        self.assertEqual(len({*one, *two}), 2 * (judge.REPETITIONS - 1))
+        for names in one:
+            self.assertEqual(sorted(names), list(range(256)))
+
+    def test_each_filter_has_a_long_list(self) -> None:
+        for seed in self.SEEDS:
+            workload = judge.generate_workload(seed, include_adversarial=False)
+            held = {key[1] for _, pairs in workload["datas"].values() for key, _ in pairs}
+            lists = {kind: args[1] for kind, args in workload["ops"] if "Policies" in kind and len(args[1]) >= 100}
+            self.assertEqual({*lists}, {"keepPolicies", "dropPolicies"})
+            keep, drop = lists["keepPolicies"], lists["dropPolicies"]
+            # Repeats for one, and ids that the Value does not have for the other.
+            self.assertEqual((len({*keep}), {*keep} <= held), (75, True))
+            self.assertEqual([p in held for p in drop], [False] * 50 + [True] * 50)
 
     def test_the_file_has_every_builtin_and_the_edge_cases(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -26,7 +26,16 @@ class Reference(unittest.TestCase):
             lines = judge._run_bin_lines(judge.REF_BIN, "digest", path, is_ref=True)
         # One pass as in the score, one for each way to make the Values, and the same answers in all.
         kinds = [kind for kind, _ in workload["ops"]]
-        self.assertEqual(lines, lines[: len(kinds)] * len(judge.PASSES))
+        made = len(kinds) * len(judge.PASSES)
+        self.assertEqual(lines[:made], lines[: len(kinds)] * len(judge.PASSES))
+        # The scored ones again as the other repetitions have them: all succeed, with other answers.
+        n = workload["n_scored"]
+        others = [lines[i : i + n] for i in range(made, len(lines), n)]
+        self.assertEqual([len(o) for o in others], [n] * (judge.REPETITIONS - 1))
+        self.assertTrue(all(line.startswith("ok ") for o in others for line in o))
+        for i, kind in enumerate(kinds[:n]):
+            if kind in ("unValueData", "insertCoin", "multiIndexArray"):
+                self.assertEqual(len({lines[i], *(o[i] for o in others)}), judge.REPETITIONS, (i, kind))
         return list(zip(kinds, lines[: len(kinds)], strict=True))
 
     def test_no_scored_operation_fails(self) -> None:

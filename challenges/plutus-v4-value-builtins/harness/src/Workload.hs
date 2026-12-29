@@ -17,6 +17,8 @@
 --                                                each c:t once and no q = 0
 --   DEFDATA    <id> <tokens...>                  prefix tree: I <int> | B <hex|_> | M <n> k v ... | L <n> ... | C <tag> <n> ...
 --   DEFARR     <id> <items>                      'NONE' or ',' separated hex ByteStrings ('_' = empty bytes)
+--   NAMES      <hex of 256 bytes>                a repetition after the first: byte b of a name becomes the b-th of these
+--   ONCE                                         the ops after it belong to the first repetition alone
 --   OP         <builtin> <args...>               builtin operations referencing defined ids; a Value is '@' and
 --                                                the place of an earlier OP, from 0, or the id of a DEFVAL
 --                                                ('multiIndexArrayScattered' builds a GHC.Compact
@@ -31,12 +33,13 @@ module Workload
 
 import Control.DeepSeq (force, rnf)
 import Control.Exception (evaluate)
-import Control.Monad (replicateM_)
+import Control.Monad (forM)
 import Data.Bits (bit, shiftR, (.&.))
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BC
 import Data.IntMap.Strict (IntMap)
+import Data.List (partition, sortOn)
 import qualified Data.IntMap.Strict as IntMap
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
@@ -113,15 +116,56 @@ data ParsedOp
   = PlainOp !(Op Operand)
   | ScatteredArrayOp !(Vector ByteString) ![Integer]
 
-loadWorkload :: FilePath -> IO [Op Operand]
+-- | The op for another repetition: names, and the places in an array, renamed by a
+-- permutation of the bytes, and the amounts in Data @r@ further from zero.
+-- What is equal stays equal, so all sizes stay, but nothing keeps its order.
+-- The arrays stay: to know one again, code has to read its items.
+vary :: ByteString -> Integer -> ParsedOp -> ParsedOp
+vary bytes r = \case
+  ScatteredArrayOp arr is -> ScatteredArrayOp arr (place <$> is)
+  PlainOp op -> PlainOp $ case given <$> op of
+    OpInsertCoin v c t q -> OpInsertCoin v (name c) (name t) q
+    OpUnValueData d -> OpUnValueData (datum d)
+    OpKeepPolicies ps v -> OpKeepPolicies (name <$> ps) v
+    OpDropPolicies ps v -> OpDropPolicies (name <$> ps) v
+    OpLookupCoin c t v -> OpLookupCoin (name c) (name t) v
+    OpMultiIndexArray arr is -> OpMultiIndexArray arr (place <$> is)
+    OpChainNegFilter v c t q p -> OpChainNegFilter v (name c) (name t) q (name p)
+    same -> same
+  where
+    name = BS.map (BS.index bytes . fromIntegral)
+    place i
+      | i >= 0 && i < 256 = toInteger (BS.index bytes (fromInteger i))
+      | otherwise = i
+    given = \case
+      Given es -> Given (Map.mapKeys name (Map.mapKeys name <$> es))
+      result -> result
+    datum = \case
+      -- Keys that were in order are put in order again. Others are a case of verify's.
+      Map kvs -> Map ((if inOrder (fst <$> kvs) then sortOn fst else id) [(datum k, datum v) | (k, v) <- kvs])
+      B b -> B (name b)
+      I q -> I (q + signum q * r)
+      d -> d
+    inOrder ks = and (zipWith (<) ks (drop 1 ks))
+
+-- | The ops of each repetition, evaluated in full. The first has all of the file,
+-- as it is. Each NAMES line makes another one, without the ops that follow ONCE.
+loadWorkload :: FilePath -> IO [[Op Operand]]
 loadWorkload path = do
   raw <- BS.readFile path
-  case parseLines (BC.lines raw) IntMap.empty IntMap.empty IntMap.empty [] of
+  let isOp = ("OP " `BS.isPrefixOf`)
+      repeated = length (filter isOp (takeWhile (/= "ONCE") (BC.lines raw)))
+      (renamings, rest) = partition ("NAMES " `BS.isPrefixOf`) (BC.lines raw)
+      parsed = (,) <$> mapM parseNames renamings <*> parseLines (filter (/= "ONCE") rest) IntMap.empty IntMap.empty IntMap.empty []
+  case parsed of
     Left err -> fail ("workload parse error: " <> err)
-    Right parsed -> do
-      ops <- mapM materializeOp parsed
-      mapM_ (evaluate . forceOp) ops
-      pure ops
+    Right (names, ops) -> forM (ops : [vary bytes r <$> take repeated ops | (r, bytes) <- zip [1 ..] names]) $ \program -> do
+      made <- mapM materializeOp program
+      made <$ mapM_ (evaluate . forceOp) made
+  where
+    parseNames line = do
+      bytes <- decodeHex (BS.drop 6 line)
+      if BS.sort bytes == BS.pack [0 .. 255] then Right bytes else Left "NAMES that is no permutation"
 
 materializeOp :: ParsedOp -> IO (Op Operand)
 materializeOp (PlainOp op) = pure op
@@ -139,13 +183,16 @@ mkScatteredList gapWidths values = do
   region <- compact ()
   let go _ acc [] = pure acc
       go (width : widths) acc (v : vs) = do
-        replicateM_ width (compactAdd region spacer)
+        -- One spacer as large as `width` of upstream's: the same gap for one call.
+        _ <- compactAdd region (spacers Vector.! width)
         acc' <- getCompact <$> compactAdd region (v : acc)
         go widths acc' vs
       go [] acc _ = pure acc
   go gapWidths [] (reverse values)
-  where
-    spacer = bit 2048 :: Integer
+
+spacers :: Vector Integer
+spacers = Vector.generate 31 (\width -> bit (2048 * width))
+{-# NOINLINE spacers #-}
 
 -- | Deterministic variable gap widths in [2..30] (mean 16 -> ~4 KiB/gap), no RNG package needed.
 deterministicGapWidths :: Word64 -> [Int]

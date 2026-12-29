@@ -6,7 +6,7 @@ reports: whatever it finds, it exits 0.
 
 The candidate is the unchanged baseline, so every score should be 1.
 
-  1. ten full scores by judge.score, on the first ten seeds: the wall guard, and
+  1. six full scores by judge.score, on the first six seeds: the wall guard, and
      the seconds that each took. One at a time, with nothing beside it.
   2. on all 41 seeds (12, 35, 106 and 0 to 39), RUNS at a time: the score, by
      judge.py's own _cost, and in the reference's counted part the bytes allocated
@@ -40,7 +40,7 @@ LIMIT = float(os.environ.get("SPIKE_LIMIT", "320"))
 SPECIAL = [12, 35, 106]
 SEEDS = [int(s) for s in os.environ.get("SPIKE_SEEDS", "").split()] or [*SPECIAL, *sorted({*range(40)} - {*SPECIAL})]
 RUNS = int(os.environ.get("SPIKE_RUNS", "4"))
-SCORES = int(os.environ.get("SPIKE_SCORES", "10"))
+SCORES = int(os.environ.get("SPIKE_SCORES", "6"))
 FAR = 0.0005
 START = time.monotonic()
 
@@ -69,7 +69,7 @@ def scores() -> dict[int, tuple[int, int]]:
     got = {}
     for s in SEEDS[:SCORES]:
         start = time.monotonic()
-        if start - START > LIMIT - 90:  # the rest is for part 2
+        if start - START > LIMIT - 140:  # the rest is for part 2
             break
         m = judge.score(s)["metrics"]
         got[s] = m["reference_instructions"], m["instructions"]
