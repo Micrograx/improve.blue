@@ -42,12 +42,15 @@ class Reference(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             path = pathlib.Path(td) / "score.wl"
             judge.write_workload_file(judge.generate_workload(1, include_adversarial=False), path)
-            load, once, again = (
-                judge._callgrind_ir(judge.REF_BIN, path, reps, is_ref=True) for reps in (0, 1, 1)
+            load, one, scored, again = (
+                judge._callgrind_ir(judge.REF_BIN, path, reps, is_ref=True)
+                for reps in (0, 1, judge.CALLGRIND_REPS, judge.CALLGRIND_REPS)
             )
-        self.assertGreater(once, load)
-        # The loads' differences (addresses, the environment) are far below a scored percent.
-        self.assertLess(abs(once - again) / (once - load), 0.001)
+        self.assertLess(load, one)
+        self.assertLess(one, scored)
+        # Starting the process costs a few thousand instructions more or less each time
+        # (addresses, the environment), whatever the repetitions: far below a scored percent.
+        self.assertLess(abs(scored - again) / (scored - load), 0.001)
 
 
 if __name__ == "__main__":
