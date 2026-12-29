@@ -126,7 +126,7 @@ reference it runs) decides scores. A change:
   run (dispatch it) judges it with the new judge.
 
 Run `scripts/ci/check-challenges.sh` before the pull request (CI's
-challenges job runs it in seven legs, `--shard 1/7` to `--shard 7/7`), and
+challenges job runs it in eight legs, `--shard 1/8` to `--shard 8/8`), and
 dispatch Preflight after the merge. A challenge's `ci.toml` says when its
 `cb preflight` runs elsewhere, and why: `preflight = "rehearsal"`
 (aiken-lms: the rehearsal's R01 runs it in the same CI run) or `"manual"`
@@ -356,11 +356,12 @@ is shared, or still written for one challenge:
   touches only its own `results.jsonl` and is rebuilt on the `main` it
   fetched, so neither is lost. A baseline record (`-f baseline=<slug>`)
   shares that challenge's group.
-- CI's challenges job checks every challenge's judge in seven legs side by
-  side (`scripts/ci/check-challenges.sh --shard I/7`, I = 1 to 7). Leg I
+- CI's challenges job checks every challenge's judge in eight legs side by
+  side (`scripts/ci/check-challenges.sh --shard I/8`, I = 1 to 8). Leg I
   takes the challenges at positions
-  I-1, I+6, ... of `challenges/*/`, so a new challenge always lands in some
-  leg; with seven challenges each leg has one, and the job takes as long as
+  I-1, I+7, ... of `challenges/*/`, so a new challenge always lands in some
+  leg; with seven challenges each leg has at most one (the eighth has none
+  yet), and the job takes as long as
   the slowest judge (about 17 minutes on 2026-12-11; plutus-falcon-512's leg
   is estimated at about 20), not all of them in a
   row. With three legs, mldsa44-verify's arrival put aiken-lms and
