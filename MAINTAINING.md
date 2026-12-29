@@ -131,8 +131,7 @@ dispatch Preflight after the merge. A challenge's `ci.toml` says when its
 `cb preflight` runs elsewhere, and why: `preflight = "rehearsal"`
 (aiken-lms: the rehearsal's R01 runs it in the same CI run) or `"manual"`
 (plutus-ml-dsa-44 and plutus-falcon-512: only the Preflight workflow does;
-plutus-v4-value-builtins: nothing does until `cb` 0.6.5 is pinned and it has
-a `THREAT_MODEL.md`);
+plutus-v4-value-builtins: nothing does until `cb` 0.6.5 is pinned);
 without the file, the script runs it. For the `"manual"` ones, dispatch
 Preflight (`gh workflow run preflight.yml -f slug=<slug>`) after any change
 to the judge, before relying on it: no pull request runs their
