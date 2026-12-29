@@ -1,5 +1,6 @@
-# `cb preflight` compiles the baseline and four broken patches (plutus-core's modules that depend
-# on PlutusCore.Value, each time) and scores the baseline with Callgrind: too long for every pull
-# request. A maintainer dispatches the Preflight workflow instead. The judge's own tests
-# (judge/test.sh) do run on every pull request.
+# Where CI runs this challenge's `cb preflight` (scripts/ci/check-challenges.sh has the format).
+# Nowhere yet: the pinned cb 0.6.4 refuses a challenge.toml with both [submissions] and [haskell],
+# and there is no THREAT_MODEL.md. Time is no reason: the challenges job has room for it even
+# after a cold build of the toolchain (MAINTAINING.md, "More than one challenge"). Delete this
+# file when cb.pin is 0.6.5 or later and THREAT_MODEL.md is there.
 preflight = "manual"

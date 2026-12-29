@@ -130,7 +130,8 @@ challenges job runs it in eight legs, `--shard 1/8` to `--shard 8/8`), and
 dispatch Preflight after the merge. A challenge's `ci.toml` says when its
 `cb preflight` runs elsewhere, and why: `preflight = "rehearsal"`
 (aiken-lms: the rehearsal's R01 runs it in the same CI run) or `"manual"`
-(plutus-ml-dsa-44 and plutus-falcon-512: only the Preflight workflow does);
+(plutus-ml-dsa-44 and plutus-falcon-512: only the Preflight workflow does;
+plutus-v4-value-builtins: nothing does until `cb` 0.6.5 is pinned);
 without the file, the script runs it. For the `"manual"` ones, dispatch
 Preflight (`gh workflow run preflight.yml -f slug=<slug>`) after any change
 to the judge, before relying on it: no pull request runs their
@@ -358,8 +359,9 @@ against cb; nothing runs it. Every page of `web/` differs from cb's since it loa
 
 ## More than one challenge
 
-The repository has seven challenges: aiken-lms and plutus-slh-dsa, closed
-on 2026-12-21, and the open plutus-falcon-512, plutus-ml-dsa-44,
+The repository has eight challenges: plutus-v4-value-builtins, a draft in
+Haskell ("Prebuilt toolchains", above); aiken-lms and plutus-slh-dsa, closed
+on 2026-12-21; and the open plutus-falcon-512, plutus-ml-dsa-44,
 slhdsa128s-verify, slhdsa-shake128s-verify and mldsa44-verify (C with x86_64 and
 aarch64 backends, judged with the C verify kit in its `judge/ckit/`, not a
 cb kit; its judge
@@ -400,8 +402,7 @@ is shared, or still written for one challenge:
   side (`scripts/ci/check-challenges.sh --shard I/8`, I = 1 to 8). Leg I
   takes the challenges at positions
   I-1, I+7, ... of `challenges/*/`, so a new challenge always lands in some
-  leg; with seven challenges each leg has at most one (the eighth has none
-  yet), and the job takes as long as
+  leg; with eight challenges each leg has one, and the job takes as long as
   the slowest judge (about 17 minutes on 2026-12-11; plutus-falcon-512's leg
   is estimated at about 20), not all of them in a
   row. With three legs, mldsa44-verify's arrival put aiken-lms and
@@ -459,6 +460,17 @@ is shared, or still written for one challenge:
   preflight) about 20 of 120; one differential about 16 (the judge's 4
   minutes on those cases, doubled twice), so Accept's differential about
   46 of 105 and Preflight about 125 of 300.
+  plutus-v4-value-builtins fits them too. On a runner (CI, 2026-12-28) its
+  toolchain built from source in 13.7 min, and all that a change to
+  `Value.hs` can recompile in about 1.7; the rest is measured on a loaded
+  Apple M2 (aarch64): verify 1 to 5 s, bench 40 to 80 s, `cb preflight` 19.5
+  min. So Submission's score job is estimated at about 5 min with a pinned
+  toolchain and 18 without, of 45; Accept's, which builds and scores the
+  record too, at 8 and 21, of 75; and its leg of the challenges job at about
+  35 of 120, with a cold build and `cb preflight`. A submission that GHC
+  compiles for longer than the job has is stopped by the job's limit alone
+  (`cb` allows a build an hour), and then gets no comment: GitHub calls such
+  a run cancelled, and `comment.yml` skips those.
   `cb score` prints nothing until it is done, so `scripts/ci/score.sh`
   logs a phase timeline on stderr: `score.sh: +<secs>s <processes>` each
   time the set of judge processes running changes (sampled every 5 s), and
