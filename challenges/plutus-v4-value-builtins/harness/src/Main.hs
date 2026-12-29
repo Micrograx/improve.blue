@@ -1,26 +1,37 @@
 {-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE LambdaCase #-}
+-- A Value has to be made anew for each op in every repetition. GHC must not move
+-- that out of the loop, or make one for two ops. The judge's tests look at it.
+{-# OPTIONS_GHC -fno-cse -fno-full-laziness #-}
 
 -- | Judge harness for plutus-v4-value-builtins.
 -- Built identically against the pinned upstream plutus-core (.bin/reference)
 -- and against candidate/ (.bin/candidate).
 --
--- Subcommands:
---   harness digest WORKLOAD                 one line per op: "ok <hex>" | "err" | "inv-fail <msg>" | "exc"
---   harness nf     WORKLOAD                 one line per op: "nf <thunks> <funs>" | "nf budget" | "err" | "exc"
---   harness bench  WORKLOAD REPS [FILTER]   run ops REPS times (0 = load only); prints elapsed seconds
+-- Subcommands, for a WORKLOAD that 'loadWorkload' reads into plain data:
+--   harness digest WORKLOAD                one line per op: "ok <hex>" | "err" | "inv-fail <msg>" | "exc"
+--   harness nf     WORKLOAD                one line per op: "nf <thunks> <funs>" | "nf budget" | "err" | "exc"
+--   harness bench  WORKLOAD REPS [FILTER]  REPS times: make each op's Values and run it (0 = load only)
+--   harness build  WORKLOAD REPS [FILTER]  the same without running the ops: what bench spends on their Values
+--   harness time   WORKLOAD REPS           as bench; prints the seconds of the ops, and those of making the Values
+--
+-- digest and nf go through the ops twice: first with the Values that the ops take
+-- made in one step, as bench makes them ('inBulk'), then by insertCoin, one entry
+-- after another ('byCoins'). They look at those Values too.
 module Main (main) where
 
 import qualified Codec.Serialise as CBOR
 import Control.DeepSeq (rnf)
 import Control.Exception (SomeException, evaluate, try)
-import Control.Monad (forM_, replicateM_)
+import Control.Monad (foldM, forM_, replicateM_)
 import Data.Bits (xor)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BSL
 import Data.Hashable (hash)
+import Data.Foldable (foldlM, toList)
 import Data.List (foldl')
+import Data.Map.Internal (Map (..))
 import qualified Data.Map.Strict as Map
 import Data.Word (Word64)
 import GHC.Clock (getMonotonicTime)
@@ -36,7 +47,40 @@ import PlutusCore.Builtin (BuiltinResult (..))
 import PlutusCore.Data (Data)
 import qualified PlutusCore.Flat as Flat
 import qualified PlutusCore.Value as Value
-import Workload (LoadedWorkload (..), Op (..), buildSizedValue, loadWorkload, opName)
+import Workload (Entries, Op (..), loadWorkload, opName)
+
+-- | A Value from its entries, by PlutusCore.Value's own constructor for a map.
+-- All that a candidate makes of a key, an amount or a Value is made here, so
+-- it is counted, and serves the one op that the Value is made for.
+inBulk :: Entries -> Value.Value
+inBulk = Value.pack . outer
+  where
+    -- The same tree with other keys and leaves, which is the cheapest way.
+    outer Tip = Tip
+    outer (Bin n c ts l r) = Bin n (key c) (inner ts) (outer l) (outer r)
+    inner Tip = Tip
+    inner (Bin n t q l r) = Bin n (key t) (amount q) (inner l) (inner r)
+    key b = case Value.k b of
+      Just !name -> name
+      Nothing -> error "key over 32 bytes"
+    amount i = case Value.quantity i of
+      Just !q -> q
+      Nothing -> error "amount outside 128 bits"
+{-# NOINLINE inBulk #-}
+
+-- | The same Value by insertCoin.
+byCoins :: Entries -> Value.Value
+byCoins es = case foldlM insert Value.empty [(c, t, q) | (c, ts) <- Map.toAscList es, (t, q) <- Map.toAscList ts] of
+  BuiltinSuccess v -> v
+  BuiltinSuccessWithLogs _ v -> v
+  BuiltinFailure _ _ -> error "insertCoin failed"
+  where
+    insert v (c, t, q) = Value.insertCoin c t q v
+
+-- | The op with its Values made, each for itself.
+withValues :: (Entries -> Value.Value) -> Op Entries -> IO (Op Value.Value)
+withValues make = traverse (evaluate . make)
+{-# INLINE withValues #-}
 
 -- | Unified typed result so 'bench', 'digest', and 'nf' execute identical code paths.
 data OpOut
@@ -75,7 +119,7 @@ forceNfOut = \case
   OutValue v -> v `seq` ()
   out -> forceBenchOut out
 
-evalOp :: Op -> BuiltinResult OpOut
+evalOp :: Op Value.Value -> BuiltinResult OpOut
 evalOp = \case
   OpInsertCoin v c t q -> OutValue <$> Value.insertCoin c t q v
   OpUnionValue a b -> OutValue <$> Value.unionValue a b
@@ -98,8 +142,6 @@ evalOp = \case
         !np = Map.size (Value.negativesByPolicy v)
         !ou = Map.size (Value.unpack v)
      in BuiltinSuccess (OutAccessors ts mi na np ou)
-  OpValueDataBoundary n ->
-    OutData <$> Value.valueData (buildSizedValue n)
   OpChainNegFilter v c t q p -> do
     v1 <- Value.insertCoin c t q v
     v2 <- Value.dropPolicies [p] v1
@@ -162,9 +204,7 @@ digestOut = \case
               , Value.maxInnerSize v
               , Value.negativeAmounts v
               , [(Value.unK c, n) | (c, n) <- Map.toAscList (Value.negativesByPolicy v)]
-              , [ (Value.unK c, [(Value.unK t, Value.unQuantity q) | (t, q) <- ts])
-                | (c, ts) <- Value.toList v
-                ]
+              , entries v
               , hash v
               )
             payload = CBOR.serialise meta <> CBOR.serialise v <> BSL.fromStrict (Flat.flat v)
@@ -176,25 +216,36 @@ digestOut = \case
   OutArray xs -> "ok " <> digestBytes (CBOR.serialise xs)
   OutAccessors a b c d e -> "ok " <> digestBytes (CBOR.serialise (a, b, c, d, e))
 
-runDigest :: [Op] -> IO ()
-runDigest ops = forM_ ops $ \op -> do
-  r <- try (evaluate (forceResult (evalOp op))) :: IO (Either SomeException (Maybe OpOut))
-  putStrLn $ case r of
-    Left _ -> "exc"
-    Right Nothing -> "err"
-    Right (Just out) -> digestOut out
+runDigest :: (Entries -> Value.Value) -> [Op Entries] -> IO ()
+runDigest make ops = forM_ ops $ \op -> do
+  r <- try $ do
+    ready <- withValues make op
+    case concat (zipWith inputFault (toList op) (toList ready)) of
+      [] -> maybe "err" digestOut <$> evaluate (forceResult (evalOp ready))
+      why : _ -> pure ("inv-fail input " <> why)
+  putStrLn (either (\e -> const "exc" (e :: SomeException)) id r)
 
-runNf :: [Op] -> IO ()
-runNf ops = forM_ ops $ \op -> do
-  r <- try (evaluate (forceResult (evalOp op))) :: IO (Either SomeException (Maybe OpOut))
-  case r of
-    Left _ -> putStrLn "exc"
-    Right Nothing -> putStrLn "err"
-    Right (Just out) -> do
-      walk <- unevaluated out
-      putStrLn $ case walk of
-        Nothing -> "nf budget"
-        Just (t, f) -> "nf " <> show t <> " " <> show f
+entries :: Value.Value -> [(ByteString, [(ByteString, Integer)])]
+entries v = [(Value.unK c, [(Value.unK t, Value.unQuantity q) | (t, q) <- ts]) | (c, ts) <- Value.toList v]
+
+-- | What is wrong with a Value that was made from these entries.
+inputFault :: Entries -> Value.Value -> [String]
+inputFault es v = maybe id (:) (checkValueInvariants v) ["other-entries" | Map.toAscList (Map.toAscList <$> es) /= entries v]
+
+runNf :: (Entries -> Value.Value) -> [Op Entries] -> IO ()
+runNf make ops = forM_ ops $ \op -> do
+  r <- try $ do
+    ready <- withValues make op
+    -- Before the op, which may evaluate what is left in them.
+    inputs <- mapM unevaluated (toList ready)
+    out <- evaluate (forceResult (evalOp ready))
+    mapM (fmap (: inputs) . unevaluated) out
+  putStrLn $ case r of
+    Left e -> const "exc" (e :: SomeException)
+    Right Nothing -> "err"
+    Right (Just walks) -> case sequence walks of
+      Nothing -> "nf budget"
+      Just counts -> "nf " <> show (sum (map fst counts)) <> " " <> show (sum (map snd counts))
 
 forceResult :: BuiltinResult OpOut -> Maybe OpOut
 forceResult = \case
@@ -202,38 +253,54 @@ forceResult = \case
   BuiltinSuccess out -> forceNfOut out `seq` Just out
   BuiltinSuccessWithLogs _ out -> forceNfOut out `seq` Just out
 
-runBench :: [Op] -> Int -> IO ()
-runBench ops reps = do
-  t0 <- getMonotonicTime
-  replicateM_ reps $
-    forM_ ops $ \op ->
-      case evalOp op of
-        BuiltinFailure _ _ -> pure ()
-        BuiltinSuccess out -> evaluate (forceBenchOut out)
-        BuiltinSuccessWithLogs _ out -> evaluate (forceBenchOut out)
-  t1 <- getMonotonicTime
-  print (t1 - t0)
+-- | Runs the op, whose Values are made, and evaluates its answer.
+runOp :: Op Value.Value -> IO ()
+runOp op = case evalOp op of
+  BuiltinFailure _ _ -> pure ()
+  BuiltinSuccess out -> evaluate (forceBenchOut out)
+  BuiltinSuccessWithLogs _ out -> evaluate (forceBenchOut out)
+{-# NOINLINE runOp #-}
+
+runBench :: (Op Value.Value -> IO ()) -> [Op Entries] -> Int -> IO ()
+runBench run ops reps = do
+  _ <- evaluate (length ops)
+  performMajorGC
+  replicateM_ reps $ forM_ ops $ \op -> withValues inBulk op >>= run
+
+-- | Seconds of the ops, and of making their Values.
+data Seconds = Seconds !Double !Double
+
+runTime :: [Op Entries] -> Int -> IO ()
+runTime ops reps = do
+  _ <- evaluate (length ops)
+  performMajorGC
+  Seconds run make <- foldM (\acc _ -> foldM once acc ops) (Seconds 0 0) [1 .. reps]
+  putStrLn (show run <> " " <> show make)
+  where
+    once (Seconds run make) op = do
+      t0 <- getMonotonicTime
+      ready <- withValues inBulk op
+      t1 <- getMonotonicTime
+      runOp ready
+      t2 <- getMonotonicTime
+      pure (Seconds (run + (t2 - t1)) (make + (t1 - t0)))
 
 main :: IO ()
 main = do
   args <- getArgs
   case args of
-    ["digest", path] -> do
-      wl <- loadWorkload path
-      runDigest (wlOps wl)
-    ["nf", path] -> do
-      wl <- loadWorkload path
-      runNf (wlOps wl)
-    ["bench", path, repsStr] -> do
-      wl <- loadWorkload path
-      performMajorGC
-      runBench (wlOps wl) (read repsStr)
-    ["bench", path, repsStr, filt] -> do
-      wl <- loadWorkload path
-      let !ops = if filt == "all" then wlOps wl else filter (\op -> opName op == filt) (wlOps wl)
-      _ <- evaluate (length ops)
-      performMajorGC
-      runBench ops (read repsStr)
+    ["digest", path] -> loadWorkload path >>= \ops -> mapM_ (`runDigest` ops) ways
+    ["nf", path] -> loadWorkload path >>= \ops -> mapM_ (`runNf` ops) ways
+    ["time", path, reps] -> loadWorkload path >>= \ops -> runTime ops (read reps)
+    ["bench", path, reps] -> bench runOp path reps "all"
+    ["bench", path, reps, filt] -> bench runOp path reps filt
+    ["build", path, reps] -> bench (const (pure ())) path reps "all"
+    ["build", path, reps, filt] -> bench (const (pure ())) path reps filt
     _ -> do
-      hPutStrLn stderr "usage: plutus-v4-value-harness (digest FILE | nf FILE | bench FILE REPS [BUILTIN])"
+      hPutStrLn stderr "usage: plutus-v4-value-harness (digest | nf | time | bench | build) FILE [REPS [BUILTIN]]"
       exitFailure
+  where
+    ways = [inBulk, byCoins]
+    bench run path reps filt = do
+      ops <- loadWorkload path
+      runBench run (if filt == "all" then ops else filter ((== filt) . opName) ops) (read reps)

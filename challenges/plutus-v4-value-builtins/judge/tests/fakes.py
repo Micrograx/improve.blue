@@ -2,8 +2,9 @@
 
 `install` writes a reference, a candidate and a `valgrind` that runs its program
 with UNDER_CALLGRIND=1 and reports a made-up count: 1000 to load the workload,
-and 2000 (reference) or 1000 (candidate) to run it. A binary's behaviour is
-named when it is installed; every other thing it does is what a good one does.
+500 to make the Values, and 2000 (reference) or 1000 (candidate) for the
+operations. A binary's behaviour is named when it is installed; every other thing
+it does is what a good one does.
 """
 from __future__ import annotations
 
@@ -20,6 +21,9 @@ CHALLENGE = pathlib.Path(__file__).resolve().parents[2]
 
 HARNESS = r"""#!/bin/sh
 behaviour='@BEHAVIOUR@'
+# lines FIRST SECOND: one of them for each op, in each of the two passes
+lines() { for l in "$1" "$2"; do grep '^OP ' "$workload" | sed "s/.*/$l/"; done; }
+workload=$2
 if [ -n "${UNDER_CALLGRIND:-}" ]; then
     case $behaviour in
     callgrind-fails) echo "no luck" >&2; exit 1 ;;
@@ -27,38 +31,42 @@ if [ -n "${UNDER_CALLGRIND:-}" ]; then
     esac
     exit 0
 fi
-# bench WORKLOAD REPS +RTS ... -t --machine-readable -RTS: 500 bytes to load the
-# workload, and 3000 (reference) or 7000 (candidate) to run it.
-case " $* " in *" +RTS "*" -t "*)
-    case $3:$0 in 0:*) n=500 ;; */reference) n=3500 ;; *) n=7500 ;; esac
+# MODE WORKLOAD REPS +RTS ... -tFILE --machine-readable -RTS: 1500 bytes to load
+# the workload and make the Values, and 3000 (reference) or 7000 (candidate) for
+# the operations.
+for a in "$@"; do case $a in -t*)
+    case $1:$0 in build:*) n=1500 ;; */reference) n=4500 ;; *) n=8500 ;; esac
     case $behaviour in
-    allocates-nothing) n=500 ;;
+    allocates-nothing) n=1500 ;;
     allocates-without-a-figure) exit 0 ;;
     allocates-an-odd-figure) n=many ;;
+    says-it-allocates-1) echo ' [("bytes allocated", "1")' >&2 ;;
     esac
-    echo " [(\"bytes allocated\", \"$n\")" >&2
-    echo ' ,("num_GCs", "0")]' >&2 ;;
-esac
+    printf ' [("bytes allocated", "%s")\n ,("num_GCs", "0")]\n' "$n" >"${a#-t}" ;;
+esac; done
 case $1:$behaviour in
-bench:bench-fails | digest:digest-fails) echo "no luck" >&2; exit 1 ;;
-bench:bench-hangs | digest:digest-hangs) exec sleep 60 ;;
-bench:bench-prints-*) printf -- "${behaviour#bench-prints-}\\n" ;;
-digest:wrong-digest) grep '^OP ' "$2" | sed 's/.*/ok 00/' ;;
-digest:*) grep '^OP ' "$2" | sed 's/.*/ok aa/' ;;
-nf:lazy) grep '^OP ' "$2" | sed 's/.*/nf 3 0/' ;;
-nf:*) grep '^OP ' "$2" | sed 's/.*/nf 0 0/' ;;
-bench:*) echo 0.25 ;;
+time:time-fails | digest:digest-fails) echo "no luck" >&2; exit 1 ;;
+time:time-hangs | digest:digest-hangs) exec sleep 60 ;;
+time:writes-without-end) exec cat /dev/zero >&2 ;;
+time:time-prints-*) printf -- "${behaviour#time-prints-}\\n" ;;
+digest:wrong-digest) lines "ok 00" "ok 00" ;;
+digest:wrong-digest-by-insertCoin) lines "ok aa" "ok 00" ;;
+digest:*) lines "ok aa" "ok aa" ;;
+nf:lazy) lines "nf 3 0" "nf 3 0" ;;
+nf:lazy-by-insertCoin) lines "nf 0 0" "nf 3 0" ;;
+nf:*) lines "nf 0 0" "nf 0 0" ;;
+time:*) echo 0.25 0.75 ;;
 esac
 """
 
 VALGRIND = r"""#!/bin/sh
-# valgrind --tool=callgrind --callgrind-out-file=FILE EXE bench WORKLOAD REPS
-ir=1000
-if [ "$6" != 0 ]; then
-    case $3 in */reference) ir=3000 ;; *) ir=2000 ;; esac
-    if grep -q "^behaviour='no-work'" "$3"; then ir=1000; fi
-fi
-if ! grep -q "^behaviour='callgrind-no-total'" "$3"; then echo "summary: $ir"; fi >"${2#*=}"
+# valgrind --tool=callgrind --callgrind-out-file=FILE EXE MODE WORKLOAD REPS
+is() { grep -q "^behaviour='$1'" "$exe"; }
+exe=$3 build=500 ops=1000
+case $exe in */reference) ops=2000 ;; esac
+if is builds-dear; then build=800; elif is builds-cheap; then build=300; fi
+if [ "$4" = build ] || is no-work; then ops=0; fi
+if ! is callgrind-no-total; then echo "summary: $((1000 + build + ops))"; fi >"${2#*=}"
 shift 2
 UNDER_CALLGRIND=1 exec "$@"
 """

@@ -1,11 +1,18 @@
 {-# LANGUAGE BangPatterns #-}
+{-# LANGUAGE DeriveTraversable #-}
 {-# LANGUAGE LambdaCase #-}
+{-# LANGUAGE OverloadedStrings #-}
 
 -- | Deterministic line-based workload loader and operation model for
 -- PlutusCore.Value and PlutusCore.Arrays builtins.
 --
+-- What it loads is plain data: a Value is a map of its entries ('Entries').
+-- This module imports neither PlutusCore.Value nor PlutusCore.Arrays, so no code
+-- of a candidate has touched anything that is loaded.
+--
 -- Wire format (UTF-8 lines, '#' comments and blank lines ignored):
---   DEFVAL     <id> <entries>                    entries = 'NONE' or ';' separated c:t=q (c,t hex or '_' for empty bytes)
+--   DEFVAL     <id> <entries>                    entries = 'NONE' or ';' separated c:t=q (c,t hex or '_' for empty bytes),
+--                                                each c:t once and no q = 0
 --   DEFVAL_GEN <id> <nPols> <toksPerPol> <negM>  synthesizes canonical multi-asset Value for scaling probes
 --   DEFDATA    <id> <tokens...>                  prefix tree: I <int> | B <hex|_> | M <n> k v ... | L <n> ... | C <tag> <n> ...
 --   DEFARR     <id> <items>                      'NONE' or ',' separated hex ByteStrings ('_' = empty bytes)
@@ -14,53 +21,53 @@
 --                                                scattered index list matching Benchmarks/Arrays.hs)
 module Workload
   ( Op (..)
-  , LoadedWorkload (..)
+  , Entries
   , opName
   , loadWorkload
-  , buildSizedValue
   ) where
 
 import Control.DeepSeq (force, rnf)
+import Control.Exception (evaluate)
 import Control.Monad (replicateM_)
-import Data.Bits (bit, shiftL, shiftR, (.&.), (.|.))
+import Data.Bits (bit, shiftR, (.&.))
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
-import Data.Char (ord)
+import qualified Data.ByteString.Char8 as BC
 import Data.IntMap.Strict (IntMap)
 import qualified Data.IntMap.Strict as IntMap
-import Data.List (foldl')
+import Data.Map.Strict (Map)
+import qualified Data.Map.Strict as Map
 import Data.Vector.Strict (Vector)
 import qualified Data.Vector.Strict as Vector
 import Data.Word (Word64, Word8)
 import GHC.Compact (compact, compactAdd, getCompact)
 
-import PlutusCore.Builtin (BuiltinResult (..))
 import PlutusCore.Data (Data (..))
-import qualified PlutusCore.Value as Value
 
-data Op
-  = OpInsertCoin !Value.Value !ByteString !ByteString !Integer
-  | OpUnionValue !Value.Value !Value.Value
+-- | What a Value holds, as plain data: for each currency its tokens and their
+-- amounts. No currency is without tokens, and no amount is zero.
+type Entries = Map ByteString (Map ByteString Integer)
+
+-- | An operation on Values given as @v@: 'Entries' in the workload, and
+-- PlutusCore.Value's own type once they have been made from those.
+data Op v
+  = OpInsertCoin !v !ByteString !ByteString !Integer
+  | OpUnionValue !v !v
   | OpUnValueData !Data
-  | OpScaleValue !Integer !Value.Value
-  | OpKeepPolicies ![ByteString] !Value.Value
-  | OpDropPolicies ![ByteString] !Value.Value
-  | OpPolicies !Value.Value
-  | OpAssetCount !Value.Value
-  | OpLookupCoin !ByteString !ByteString !Value.Value
-  | OpValueContains !Value.Value !Value.Value
-  | OpValueData !Value.Value
+  | OpScaleValue !Integer !v
+  | OpKeepPolicies ![ByteString] !v
+  | OpDropPolicies ![ByteString] !v
+  | OpPolicies !v
+  | OpAssetCount !v
+  | OpLookupCoin !ByteString !ByteString !v
+  | OpValueContains !v !v
+  | OpValueData !v
   | OpMultiIndexArray !(Vector ByteString) ![Integer]
-  | OpAccessors !Value.Value
-  | OpValueDataBoundary !Int
-  | OpChainNegFilter !Value.Value !ByteString !ByteString !Integer !ByteString
-  deriving (Show)
+  | OpAccessors !v
+  | OpChainNegFilter !v !ByteString !ByteString !Integer !ByteString
+  deriving (Functor, Foldable, Traversable)
 
-data LoadedWorkload = LoadedWorkload
-  { wlOps :: ![Op]
-  }
-
-opName :: Op -> String
+opName :: Op v -> String
 opName = \case
   OpInsertCoin {} -> "insertCoin"
   OpUnionValue {} -> "unionValue"
@@ -75,20 +82,22 @@ opName = \case
   OpValueData {} -> "valueData"
   OpMultiIndexArray {} -> "multiIndexArray"
   OpAccessors {} -> "accessors"
-  OpValueDataBoundary {} -> "valueData"
   OpChainNegFilter {} -> "chainNegFilter"
 
--- | Deterministically build a canonical Value with exact totalSize = n (for 40,000/40,001 boundary).
-buildSizedValue :: Int -> Value.Value
-buildSizedValue n =
-  let step !acc i =
-        let p = mkKey4 0x70 (i `div` 250)
-            t = mkKey4 0x74 (i `mod` 250)
-         in case Value.insertCoin p t 1 acc of
-              BuiltinSuccess v' -> v'
-              BuiltinSuccessWithLogs _ v' -> v'
-              BuiltinFailure _ _ -> acc
-   in foldl' step Value.empty [0 .. n - 1]
+-- | The entries of a Value with exact totalSize = n (for the 40,000/40,001 boundary).
+sizedEntries :: Int -> Entries
+sizedEntries n = nested [(mkKey4 0x70 (i `div` 250), mkKey4 0x74 (i `mod` 250), 1) | i <- [0 .. n - 1]]
+
+gridEntries :: Int -> Int -> Int -> Entries
+gridEntries nPols toksPerPol negMod =
+  nested
+    [ (mkKey4 0x67 (i `div` toksPerPol), mkKey4 0x6b (i `mod` toksPerPol), amount)
+    | i <- [0 .. nPols * toksPerPol - 1]
+    , let amount = if negMod > 0 && i `mod` negMod == 0 then -(toInteger i + 1) else toInteger i + 1
+    ]
+
+nested :: [(ByteString, ByteString, Integer)] -> Entries
+nested triples = Map.fromListWith (flip Map.union) [(c, Map.singleton t q) | (c, t, q) <- triples]
 
 mkKey4 :: Word8 -> Int -> ByteString
 mkKey4 tag i =
@@ -99,36 +108,22 @@ mkKey4 tag i =
     , fromIntegral (i .&. 0xff)
     ]
 
-genGridValue :: Int -> Int -> Int -> Either String Value.Value
-genGridValue nPols toksPerPol negMod = go Value.empty 0
-  where
-    total = nPols * toksPerPol
-    go !acc idx
-      | idx >= total = Right acc
-      | otherwise =
-          let p = mkKey4 0x67 (idx `div` toksPerPol)
-              t = mkKey4 0x6b (idx `mod` toksPerPol)
-              q = if negMod > 0 && idx `mod` negMod == 0 then -(toInteger idx + 1) else toInteger idx + 1
-           in case Value.insertCoin p t q acc of
-                BuiltinSuccess v' -> go v' (idx + 1)
-                BuiltinSuccessWithLogs _ v' -> go v' (idx + 1)
-                BuiltinFailure _ _ -> Left "DEFVAL_GEN insertCoin failed"
-
 -- | Internal parsed operation before IO materialization of scattered compact lists.
 data ParsedOp
-  = PlainOp !Op
+  = PlainOp !(Op Entries)
   | ScatteredArrayOp !(Vector ByteString) ![Integer]
 
-loadWorkload :: FilePath -> IO LoadedWorkload
+loadWorkload :: FilePath -> IO [Op Entries]
 loadWorkload path = do
-  raw <- readFile path
-  case parseLines (lines raw) IntMap.empty IntMap.empty IntMap.empty [] of
+  raw <- BS.readFile path
+  case parseLines (BC.lines raw) IntMap.empty IntMap.empty IntMap.empty [] of
     Left err -> fail ("workload parse error: " <> err)
     Right parsed -> do
       ops <- mapM materializeOp parsed
-      pure $! LoadedWorkload (forceOps ops)
+      mapM_ (evaluate . forceOp) ops
+      pure ops
 
-materializeOp :: ParsedOp -> IO Op
+materializeOp :: ParsedOp -> IO (Op Entries)
 materializeOp (PlainOp op) = pure op
 materializeOp (ScatteredArrayOp arr idxs) = do
   let seed0 = fromIntegral (length idxs * 131 + Vector.length arr * 17) :: Word64
@@ -161,55 +156,51 @@ deterministicGapWidths = go
           !w = 2 + fromIntegral ((s' `shiftR` 33) `mod` 29)
        in w : go s'
 
-forceOps :: [Op] -> [Op]
-forceOps ops = foldl' (\acc op -> seqOp op `seq` acc) ops ops
-  where
-    seqOp = \case
-      OpInsertCoin v c t q -> rnf v `seq` rnf c `seq` rnf t `seq` rnf q
-      OpUnionValue a b -> rnf a `seq` rnf b
-      OpUnValueData d -> rnf d
-      OpScaleValue s v -> rnf s `seq` rnf v
-      OpKeepPolicies ps v -> rnf ps `seq` rnf v
-      OpDropPolicies ps v -> rnf ps `seq` rnf v
-      OpPolicies v -> rnf v
-      OpAssetCount v -> rnf v
-      OpLookupCoin c t v -> rnf c `seq` rnf t `seq` rnf v
-      OpValueContains a b -> rnf a `seq` rnf b
-      OpValueData v -> rnf v
-      OpMultiIndexArray arr is -> Vector.length arr `seq` rnf is
-      OpAccessors v -> rnf v
-      OpValueDataBoundary n -> n `seq` ()
-      OpChainNegFilter v c t q p -> rnf v `seq` rnf c `seq` rnf t `seq` rnf q `seq` rnf p
+forceOp :: Op Entries -> ()
+forceOp op = foldr (seq . rnf) () op `seq` case op of
+  OpInsertCoin _ c t q -> rnf (c, t, q)
+  OpUnionValue _ _ -> ()
+  OpUnValueData d -> rnf d
+  OpScaleValue c _ -> rnf c
+  OpKeepPolicies ps _ -> rnf ps
+  OpDropPolicies ps _ -> rnf ps
+  OpPolicies _ -> ()
+  OpAssetCount _ -> ()
+  OpLookupCoin c t _ -> rnf (c, t)
+  OpValueContains _ _ -> ()
+  OpValueData _ -> ()
+  OpMultiIndexArray arr is -> Vector.length arr `seq` rnf is
+  OpAccessors _ -> ()
+  OpChainNegFilter _ c t q p -> rnf (c, t, q, p)
 
 parseLines
-  :: [String]
-  -> IntMap Value.Value
+  :: [ByteString]
+  -> IntMap Entries
   -> IntMap Data
   -> IntMap (Vector ByteString)
   -> [ParsedOp]
   -> Either String [ParsedOp]
 parseLines [] _ _ _ acc = Right (reverse acc)
 parseLines (ln : rest) vals datas arrs acc =
-  case words ln of
+  case BC.words ln of
     [] -> parseLines rest vals datas arrs acc
-    (('#' : _) : _) -> parseLines rest vals datas arrs acc
+    (w : _) | "#" `BS.isPrefixOf` w -> parseLines rest vals datas arrs acc
     ("DEFVAL" : sid : spec : []) -> do
       vid <- parseInt sid
-      v <- parseValueSpec spec
+      v <- parseEntries spec
       parseLines rest (IntMap.insert vid (force v) vals) datas arrs acc
     ("DEFVAL_GEN" : sid : snp : snt : sne : []) -> do
       vid <- parseInt sid
       np <- parseInt snp
       nt <- parseInt snt
       ne <- parseInt sne
-      v <- genGridValue np nt ne
-      parseLines rest (IntMap.insert vid (force v) vals) datas arrs acc
+      parseLines rest (IntMap.insert vid (force (gridEntries np nt ne)) vals) datas arrs acc
     ("DEFDATA" : sid : toks) -> do
       did <- parseInt sid
       (d, leftover) <- parseData toks
       if null leftover
         then parseLines rest vals (IntMap.insert did (force d) datas) arrs acc
-        else Left ("trailing DEFDATA tokens for id " <> sid)
+        else Left ("trailing DEFDATA tokens for id " <> show sid)
     ("DEFARR" : sid : spec : []) -> do
       aid <- parseInt sid
       items <- parseHexList spec
@@ -218,14 +209,14 @@ parseLines (ln : rest) vals datas arrs acc =
     ("OP" : kind : args) -> do
       op <- parseOp vals datas arrs kind args
       parseLines rest vals datas arrs (op : acc)
-    _ -> Left ("unrecognised line: " <> take 80 ln)
+    _ -> Left ("unrecognised line: " <> show (BS.take 80 ln))
 
 parseOp
-  :: IntMap Value.Value
+  :: IntMap Entries
   -> IntMap Data
   -> IntMap (Vector ByteString)
-  -> String
-  -> [String]
+  -> ByteString
+  -> [ByteString]
   -> Either String ParsedOp
 parseOp vals datas arrs kind args = case (kind, args) of
   ("insertCoin", [sv, sc, st, sq]) ->
@@ -260,43 +251,35 @@ parseOp vals datas arrs kind args = case (kind, args) of
   ("accessors", [sv]) ->
     PlainOp <$> (OpAccessors <$> getVal sv)
   ("valueDataBoundary", [sn]) ->
-    PlainOp <$> (OpValueDataBoundary <$> parseInt sn)
+    PlainOp <$> (OpValueData . sizedEntries <$> parseInt sn)
   ("chainNegFilter", [sv, sc, st, sq, sp]) ->
     PlainOp <$> (OpChainNegFilter <$> getVal sv <*> decodeHex sc <*> decodeHex st <*> parseInteger sq <*> decodeHex sp)
-  _ -> Left ("invalid OP " <> kind <> " args=" <> show args)
+  _ -> Left ("invalid OP " <> show kind <> " args=" <> show args)
   where
     getVal s = do
       i <- parseInt s
-      maybe (Left ("unknown DEFVAL id " <> s)) Right (IntMap.lookup i vals)
+      maybe (Left ("unknown DEFVAL id " <> show s)) Right (IntMap.lookup i vals)
     getData s = do
       i <- parseInt s
-      maybe (Left ("unknown DEFDATA id " <> s)) Right (IntMap.lookup i datas)
+      maybe (Left ("unknown DEFDATA id " <> show s)) Right (IntMap.lookup i datas)
     getArr s = do
       i <- parseInt s
-      maybe (Left ("unknown DEFARR id " <> s)) Right (IntMap.lookup i arrs)
+      maybe (Left ("unknown DEFARR id " <> show s)) Right (IntMap.lookup i arrs)
 
-parseValueSpec :: String -> Either String Value.Value
-parseValueSpec "NONE" = Right Value.empty
-parseValueSpec spec = do
-  triples <- mapM parseTriple (splitOn ';' spec)
-  foldMValue Value.empty triples
+parseEntries :: ByteString -> Either String Entries
+parseEntries "NONE" = Right Map.empty
+parseEntries spec = do
+  triples <- mapM parseTriple (BC.split ';' spec)
+  let es = nested triples
+  if sum (Map.size <$> es) == length triples && all (notElem 0) es
+    then Right es
+    else Left "DEFVAL with an entry twice, or a zero amount"
   where
-    parseTriple entry =
-      case break (== '=') entry of
-        (ct, '=' : sq) ->
-          case break (== ':') ct of
-            (sc, ':' : st) -> (,,) <$> decodeHex sc <*> decodeHex st <*> parseInteger sq
-            _ -> Left ("malformed DEFVAL key pair: " <> entry)
-        _ -> Left ("malformed DEFVAL entry: " <> entry)
+    parseTriple entry = case BC.split ':' entry of
+      [c, tq] | [t, q] <- BC.split '=' tq -> (,,) <$> decodeHex c <*> decodeHex t <*> parseInteger q
+      _ -> Left ("malformed DEFVAL entry: " <> show entry)
 
-    foldMValue !acc [] = Right acc
-    foldMValue !acc ((c, t, q) : xs) =
-      case Value.insertCoin c t q acc of
-        BuiltinSuccess v' -> foldMValue v' xs
-        BuiltinSuccessWithLogs _ v' -> foldMValue v' xs
-        BuiltinFailure _ _ -> Left "DEFVAL insertCoin failed"
-
-parseData :: [String] -> Either String (Data, [String])
+parseData :: [ByteString] -> Either String (Data, [ByteString])
 parseData [] = Left "unexpected end of DEFDATA"
 parseData ("I" : n : rest) = do
   i <- parseInteger n
@@ -317,9 +300,9 @@ parseData ("C" : stag : sn : rest) = do
   n <- parseInt sn
   (elems, rest') <- parseElems n rest
   Right (Constr tag elems, rest')
-parseData (tok : _) = Left ("unknown Data tag: " <> tok)
+parseData (tok : _) = Left ("unknown Data tag: " <> show tok)
 
-parsePairs :: Int -> [String] -> Either String ([(Data, Data)], [String])
+parsePairs :: Int -> [ByteString] -> Either String ([(Data, Data)], [ByteString])
 parsePairs 0 toks = Right ([], toks)
 parsePairs n toks = do
   (k', t1) <- parseData toks
@@ -327,7 +310,7 @@ parsePairs n toks = do
   (rest, t3) <- parsePairs (n - 1) t2
   Right ((k', v') : rest, t3)
 
-parseElems :: Int -> [String] -> Either String ([Data], [String])
+parseElems :: Int -> [ByteString] -> Either String ([Data], [ByteString])
 parseElems 0 toks = Right ([], toks)
 parseElems n toks = do
   (x, t1) <- parseData toks
@@ -335,47 +318,31 @@ parseElems n toks = do
   Right (x : xs, t2)
 
 -- | 'NONE' = empty list; '_' = singleton list containing empty ByteString.
-parseHexList :: String -> Either String [ByteString]
+parseHexList :: ByteString -> Either String [ByteString]
 parseHexList "NONE" = Right []
-parseHexList s = mapM decodeHex (splitOn ',' s)
+parseHexList s = mapM decodeHex (BC.split ',' s)
 
-parseIntList :: String -> Either String [Integer]
+parseIntList :: ByteString -> Either String [Integer]
 parseIntList "NONE" = Right []
-parseIntList s = mapM parseInteger (splitOn ',' s)
+parseIntList s = mapM parseInteger (BC.split ',' s)
 
-parseInt :: String -> Either String Int
-parseInt s = case reads s of
-  [(x, "")] -> Right x
-  _ -> Left ("invalid Int: " <> s)
+parseInt :: ByteString -> Either String Int
+parseInt s = case BC.readInt s of
+  Just (x, "") -> Right x
+  _ -> Left ("invalid Int: " <> show s)
 
-parseInteger :: String -> Either String Integer
-parseInteger s = case reads s of
-  [(x, "")] -> Right x
-  _ -> Left ("invalid Integer: " <> s)
+parseInteger :: ByteString -> Either String Integer
+parseInteger s = case BC.readInteger s of
+  Just (x, "") -> Right x
+  _ -> Left ("invalid Integer: " <> show s)
 
-splitOn :: Char -> String -> [String]
-splitOn _ "" = []
-splitOn sep s =
-  let (a, b) = break (== sep) s
-   in a : case b of
-        [] -> []
-        (_ : rest) -> splitOn sep rest
-
-decodeHex :: String -> Either String ByteString
+decodeHex :: ByteString -> Either String ByteString
 decodeHex "_" = Right BS.empty
-decodeHex s = BS.pack <$> go s
+decodeHex s
+  | even (BS.length s) && BS.all isHex s =
+      Right (fst (BS.unfoldrN (BS.length s `div` 2) (\i -> Just (nib i * 16 + nib (i + 1), i + 2)) 0))
+  | otherwise = Left ("invalid hex: " <> show s)
   where
-    go [] = Right []
-    go [_] = Left ("odd-length hex string: " <> s)
-    go (a : b : cs) = do
-      hi <- hexNib a
-      lo <- hexNib b
-      rest <- go cs
-      Right ((shiftL hi 4 .|. lo) : rest)
-
-hexNib :: Char -> Either String Word8
-hexNib c
-  | c >= '0' && c <= '9' = Right (fromIntegral (ord c - ord '0'))
-  | c >= 'a' && c <= 'f' = Right (fromIntegral (ord c - ord 'a' + 10))
-  | c >= 'A' && c <= 'F' = Right (fromIntegral (ord c - ord 'A' + 10))
-  | otherwise = Left ("invalid hex char: " <> [c])
+    isHex w = isDigit w || w >= 97 && w <= 102
+    isDigit w = w >= 48 && w <= 57
+    nib i = let w = BS.index s i in if isDigit w then w - 48 else w - 87

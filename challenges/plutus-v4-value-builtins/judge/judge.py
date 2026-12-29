@@ -15,18 +15,21 @@ From Cerkoryn's scaffold for this challenge, Apache-2.0 (NOTICE).
 """
 from __future__ import annotations
 
+import functools
 import json
 import math
 import os
 import pathlib
 import random
 import re
+import resource
 import shutil
 import statistics
 import subprocess
 import sys
 import tempfile
-from typing import Any
+from collections.abc import Callable
+from typing import Any, NamedTuple
 
 CHALLENGE_DIR = pathlib.Path(__file__).resolve().parent.parent
 BIN_DIR = CHALLENGE_DIR / ".bin"
@@ -46,9 +49,13 @@ CALLGRIND_REPS = int(os.environ.get("CB_CALLGRIND_REPS", "20"))
 WALL_ATTEMPTS = 3
 # The counted runs' allocation area, not the timed ones'. With GHC's own 4 MB a
 # major garbage collection falls in the counted part on some seeds, by chance,
-# and is 7 to 11% of the count. The counted part starts after a collection and
-# has none while it allocates less than this (the reference: about 20 MB).
+# and is worth many times the bar. The counted part starts after a collection
+# and has none while it allocates less than this (the reference: about 85 MB,
+# most of it for the Values that the operations take).
 COUNT_AREA = "-A256m"
+# The largest file that a program may write; one that goes on is killed. What it
+# writes to stderr goes to a file. A Callgrind report is under 1 MB.
+MAX_FILE_BYTES = 64 << 20
 # Seconds for one run of a binary.
 VERIFY_TIMEOUT = 120
 CALLGRIND_TIMEOUT = 300
@@ -465,20 +472,27 @@ def _fault(is_ref: bool) -> type[RuntimeError]:
     return InfraError if is_ref else Refusal
 
 
-def _run(cmd: list[str], exe: pathlib.Path, timeout: int, is_ref: bool) -> subprocess.CompletedProcess[str]:
-    """`cmd`, which runs `exe` (itself, or under valgrind) and has succeeded."""
+def _run(cmd: list[str], exe: pathlib.Path, timeout: int, is_ref: bool) -> str:
+    """The stdout of `cmd`, which runs `exe` (itself, or under valgrind) and has
+    succeeded. Its stderr is for people: a candidate can write there, so nothing
+    is decided by it, and only its end is read."""
     what = exe.name if cmd[0] == str(exe) else f"{exe.name} under {cmd[0]}"
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout)
-    except subprocess.TimeoutExpired:
-        raise _fault(is_ref)(f"{what}: over {timeout} s") from None
-    if proc.returncode != 0:
-        raise _fault(is_ref)(f"{what} exited {proc.returncode}: {proc.stderr[-300:]}")
-    return proc
+    with tempfile.TemporaryFile() as err:
+        try:
+            proc = subprocess.run(
+                cmd, stdout=subprocess.PIPE, stderr=err, text=True, errors="replace", timeout=timeout
+            )
+        except subprocess.TimeoutExpired:
+            raise _fault(is_ref)(f"{what}: over {timeout} s") from None
+        if proc.returncode != 0:
+            err.seek(max(0, err.seek(0, os.SEEK_END) - 300))
+            end = err.read().decode(errors="replace")
+            raise _fault(is_ref)(f"{what} exited {proc.returncode}: {end}")
+    return proc.stdout
 
 
 def _run_bin_lines(exe: pathlib.Path, subcmd: str, wl_path: pathlib.Path, *, is_ref: bool = False) -> list[str]:
-    return _run([str(exe), subcmd, str(wl_path)], exe, VERIFY_TIMEOUT, is_ref).stdout.splitlines()
+    return _run([str(exe), subcmd, str(wl_path)], exe, VERIFY_TIMEOUT, is_ref).splitlines()
 
 
 def _parse_nf(line: str) -> tuple[int, int] | None:
@@ -487,59 +501,81 @@ def _parse_nf(line: str) -> tuple[int, int] | None:
 
 
 def _callgrind_ir(
-    exe: pathlib.Path, wl_path: pathlib.Path, reps: int, filt: str = "all", *, is_ref: bool = False
+    exe: pathlib.Path, wl_path: pathlib.Path, mode: str, reps: int, filt: str = "all", *, is_ref: bool = False
 ) -> int:
-    with tempfile.NamedTemporaryFile(suffix=".cg", delete=False) as tf:
-        cg_path = pathlib.Path(tf.name)
-    try:
-        cmd = [
-            "valgrind",
-            "--tool=callgrind",
-            f"--callgrind-out-file={cg_path}",
-            str(exe),
-            "bench",
-            str(wl_path),
-            str(reps),
-        ]
+    """The instructions of a whole run of the harness in `mode`: "bench" or "build"."""
+    with tempfile.NamedTemporaryFile(suffix=".cg") as report:
+        cmd = ["valgrind", "--tool=callgrind", f"--callgrind-out-file={report.name}"]
+        cmd += [str(exe), mode, str(wl_path), str(reps)]
         if filt != "all":
             cmd.append(filt)
         cmd += ["+RTS", COUNT_AREA, "-RTS"]
         _run(cmd, exe, CALLGRIND_TIMEOUT, is_ref)
-        m = re.search(rb"^(?:summary|totals):\s+(\d+)", cg_path.read_bytes(), re.M)
-        if not m:
-            raise _fault(is_ref)(f"callgrind reported no total for {exe.name}")
-        return int(m.group(1))
-    finally:
-        cg_path.unlink(missing_ok=True)
-
-
-def _rts_figure(exe: pathlib.Path, wl_path: pathlib.Path, reps: int, name: str, *, is_ref: bool = False) -> int:
-    """One figure of GHC's own statistics for a run with the counted runs' setting."""
-    rts = ["+RTS", COUNT_AREA, "-t", "--machine-readable", "-RTS"]
-    err = _run([str(exe), "bench", str(wl_path), str(reps), *rts], exe, WALL_TIMEOUT, is_ref).stderr
-    m = re.search(rf'\("{re.escape(name)}", "(\d+)"\)', err)
+        m = re.search(rb"^(?:summary|totals):\s+(\d+)", pathlib.Path(report.name).read_bytes(), re.M)
     if not m:
-        raise _fault(is_ref)(f"{exe.name} reported no {name!r}, for what it allocates: {err[-100:]!r}")
+        raise _fault(is_ref)(f"callgrind reported no total for {exe.name}")
     return int(m.group(1))
 
 
-def _allocated(exe: pathlib.Path, wl_path: pathlib.Path, *, is_ref: bool = False) -> int:
-    """The bytes that the counted repetitions allocate."""
-    load, work = (_rts_figure(exe, wl_path, r, "bytes allocated", is_ref=is_ref) for r in (0, CALLGRIND_REPS))
-    if work <= load:
-        raise _fault(is_ref)(f"{exe.name} allocated nothing in {CALLGRIND_REPS} repetitions: {load}, {work}")
-    return work - load
+def _rts_figure(
+    exe: pathlib.Path, wl_path: pathlib.Path, mode: str, reps: int, name: str, *, is_ref: bool = False
+) -> int:
+    """One figure of GHC's own statistics for a run with the counted runs' setting.
+    GHC writes them to a file of the judge's, which no code of a candidate knows."""
+    with tempfile.NamedTemporaryFile(suffix=".rts") as stats:
+        rts = ["+RTS", COUNT_AREA, f"-t{stats.name}", "--machine-readable", "-RTS"]
+        _run([str(exe), mode, str(wl_path), str(reps), *rts], exe, WALL_TIMEOUT, is_ref)
+        text = pathlib.Path(stats.name).read_text(encoding="utf-8", errors="replace")
+    m = re.search(rf'\("{re.escape(name)}", "(\d+)"\)', text)
+    if not m:
+        raise _fault(is_ref)(f"{exe.name} reported no {name!r}, for what it allocates: {text[-100:]!r}")
+    return int(m.group(1))
 
 
-def _wall_seconds(exe: pathlib.Path, wl_path: pathlib.Path, reps: int, *, is_ref: bool = False) -> float:
-    out = _run([str(exe), "bench", str(wl_path), str(reps)], exe, WALL_TIMEOUT, is_ref).stdout
+class Cost(NamedTuple):
+    """What the operations cost both programs, and what `build` runs cost, whole."""
+
+    reference: int
+    candidate: int
+    reference_build: int
+    candidate_build: int
+
+
+def _cost(measure: Callable[..., int]) -> Cost:
+    """`measure(exe, mode, reps, is_ref=)` for the operations alone.
+
+    In every repetition the harness makes the Values that an operation takes, and
+    then runs it (`bench`); `build` only makes them. Making them costs several
+    times what the operations do, and `pack`, which makes them, is no builtin. So
+    the reference's `build` run is taken off its `bench` run, and off the
+    candidate's, whose own dearer way to make them is thus counted in full. A
+    cheaper one is worth nothing by itself: then its own `build` run is taken off.
+    """
+    runs = {}
+    for exe, is_ref in ((REF_BIN, True), (CAND_BIN, False)):
+        for mode in ("build", "bench"):
+            runs[mode, is_ref] = measure(exe, mode, CALLGRIND_REPS, is_ref=is_ref)
+    build_ref, build_cand = runs["build", True], runs["build", False]
+    return Cost(
+        reference=runs["bench", True] - build_ref,
+        candidate=runs["bench", False] - min(build_ref, build_cand),
+        reference_build=build_ref,
+        candidate_build=build_cand,
+    )
+
+
+def _wall_seconds(
+    exe: pathlib.Path, wl_path: pathlib.Path, reps: int, *, is_ref: bool = False
+) -> tuple[float, float]:
+    """The seconds of the operations, and of making their Values."""
+    out = _run([str(exe), "time", str(wl_path), str(reps)], exe, WALL_TIMEOUT, is_ref)
     try:
-        seconds = float(out.split()[-1])
-    except (IndexError, ValueError):
-        seconds = math.nan
-    if not 0 < seconds < math.inf:
-        raise _fault(is_ref)(f"{exe.name} bench printed no time: {out[-100:]!r}")
-    return seconds
+        ops, build = map(float, out.split())
+    except ValueError:
+        ops = build = math.nan
+    if not (0 < ops < math.inf and 0 < build < math.inf):
+        raise _fault(is_ref)(f"{exe.name} printed no times: {out[-100:]!r}")
+    return ops, build
 
 
 # ---------------------------------------------------------------------------
@@ -554,12 +590,16 @@ def rel_mad(xs: list[float]) -> float:
 
 
 def run_paired_wall_guard(
-    measure_once,
+    measure_once: Callable[[bool], tuple[float, float]],
     blocks: int,
     max_dispersion: float,
     max_attempts: int = WALL_ATTEMPTS,
 ) -> dict[str, Any]:
     """Run mirrored BCCB/CBBC paired wall-time blocks.
+
+    `measure_once(is_candidate)` gives the seconds of the operations and those of
+    making their Values. A block's ratio is the candidate's worse one: of the
+    operations alone, or with the making. The spreads are the operations'.
 
     Retries only unstable measurements (dispersion > max_dispersion). The first
     stable measurement decides pass vs regressed so a regression cannot be
@@ -586,14 +626,20 @@ def run_paired_wall_guard(
                 if k % 4 in (0, 3)
                 else [True, False, False, True]
             )
-            b_blk: list[float] = []
-            c_blk: list[float] = []
+            b_blk: list[tuple[float, float]] = []
+            c_blk: list[tuple[float, float]] = []
             for is_cand in order:
-                t = measure_once(is_cand)
-                (c_blk if is_cand else b_blk).append(t)
-            ratios.append(statistics.median(c_blk) / statistics.median(b_blk))
-            all_b.extend(b_blk)
-            all_c.extend(c_blk)
+                (c_blk if is_cand else b_blk).append(measure_once(is_cand))
+            b_ops, c_ops = ([ops for ops, _ in blk] for blk in (b_blk, c_blk))
+            b_sum, c_sum = ([ops + build for ops, build in blk] for blk in (b_blk, c_blk))
+            ratios.append(
+                max(
+                    statistics.median(c_ops) / statistics.median(b_ops),
+                    statistics.median(c_sum) / statistics.median(b_sum),
+                )
+            )
+            all_b.extend(b_ops)
+            all_c.extend(c_ops)
         g = statistics.geometric_mean(ratios)
         cross = max(abs(r / g - 1.0) for r in ratios)
         mad_c = rel_mad(all_c)
@@ -645,7 +691,8 @@ def _compare_verify_outputs(
     cand_dig: list[str],
     wl_path: pathlib.Path,
 ) -> dict[str, Any]:
-    ops = wl["ops"]
+    # The harness goes through the operations once for each way to make their Values.
+    ops = [(f"{kind}{how}", args) for how in ("", " on Values by insertCoin") for kind, args in wl["ops"]]
     if len(ref_dig) != len(ops):
         raise InfraError(f"reference emitted {len(ref_dig)} digest lines for {len(ops)} ops")
     ref_bad = [
@@ -710,8 +757,8 @@ def _compare_verify_outputs(
     return {
         "ok": True,
         "detail": (
-            f"all {len(ops)} ops matched ({len(ok_indices)} ok + {n_err} expected rejections), "
-            f"invariants and HeapWalk clean"
+            f"all {len(wl['ops'])} ops matched in both passes ({len(ok_indices)} ok + {n_err} expected "
+            f"rejections), invariants and HeapWalk clean"
         ),
     }
 
@@ -732,29 +779,27 @@ def score(seed: int) -> dict[str, Any]:
         wl_path = pathlib.Path(td) / "score.wl"
         write_workload_file(wl, wl_path)
 
-        ref_base = _callgrind_ir(REF_BIN, wl_path, 0, "all", is_ref=True)
-        cand_base = _callgrind_ir(CAND_BIN, wl_path, 0, "all")
-        ir_ref = _callgrind_ir(REF_BIN, wl_path, CALLGRIND_REPS, "all", is_ref=True) - ref_base
-        ir_cand = _callgrind_ir(CAND_BIN, wl_path, CALLGRIND_REPS, "all") - cand_base
-        for role, ir, is_ref in (("reference", ir_ref, True), ("candidate", ir_cand, False)):
-            if ir <= 0:
-                raise _fault(is_ref)(f"non-positive Callgrind Ir delta of the {role}: {ir}")
+        def instructions(exe: pathlib.Path, mode: str, reps: int, *, is_ref: bool, filt: str = "all") -> int:
+            return _callgrind_ir(exe, wl_path, mode, reps, filt, is_ref=is_ref)
 
-        allocated_ref = _allocated(REF_BIN, wl_path, is_ref=True)
-        allocated_cand = _allocated(CAND_BIN, wl_path)
+        def allocation(exe: pathlib.Path, mode: str, reps: int, *, is_ref: bool) -> int:
+            return _rts_figure(exe, wl_path, mode, reps, "bytes allocated", is_ref=is_ref)
+
+        ir, allocated = _cost(instructions), _cost(allocation)
+        for what, cost in (("instructions", ir), ("bytes allocated", allocated)):
+            for role, spent, is_ref in (("reference", cost.reference, True), ("candidate", cost.candidate, False)):
+                if spent <= 0:
+                    raise _fault(is_ref)(f"the operations cost the {role} no {what}: {spent}")
 
         per_builtin: dict[str, dict[str, Any]] = {}
         if os.environ.get("CB_PER_BUILTIN") == "1":
             for b in BUILTINS_ALL:
-                br = _callgrind_ir(REF_BIN, wl_path, CALLGRIND_REPS, b, is_ref=True) - _callgrind_ir(
-                    REF_BIN, wl_path, 0, b, is_ref=True
-                )
-                bc = _callgrind_ir(CAND_BIN, wl_path, CALLGRIND_REPS, b) - _callgrind_ir(CAND_BIN, wl_path, 0, b)
-                if br > 0 and bc > 0:
+                one = _cost(functools.partial(instructions, filt=b))
+                if one.reference > 0 and one.candidate > 0:
                     per_builtin[b] = {
-                        "reference_ir": br,
-                        "candidate_ir": bc,
-                        "speedup": round(br / bc, 4),
+                        "reference_ir": one.reference,
+                        "candidate_ir": one.candidate,
+                        "speedup": round(one.reference / one.candidate, 4),
                     }
 
         wall_info = run_paired_wall_guard(
@@ -767,11 +812,13 @@ def score(seed: int) -> dict[str, Any]:
 
     return {
         "metrics": {
-            "speedup": round(ir_ref / ir_cand, 6),
-            "instructions": ir_cand,
-            "reference_instructions": ir_ref,
-            "allocated": allocated_cand,
-            "reference_allocated": allocated_ref,
+            "speedup": round(ir.reference / ir.candidate, 6),
+            "instructions": ir.candidate,
+            "reference_instructions": ir.reference,
+            "build_instructions": ir.candidate_build,
+            "reference_build_instructions": ir.reference_build,
+            "allocated": allocated.candidate,
+            "reference_allocated": allocated.reference,
             **wall_info,
             "n_ops": len(wl["ops"]),
             "per_builtin": per_builtin,
@@ -802,6 +849,9 @@ def main(argv: list[str]) -> int:
     except ValueError:
         return _failed(cmd, f"invalid CB_SEED: {seed_str!r}", infra=True)
 
+    _, hard = resource.getrlimit(resource.RLIMIT_FSIZE)  # the programs inherit the limit
+    limit = MAX_FILE_BYTES if hard == resource.RLIM_INFINITY else min(MAX_FILE_BYTES, hard)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (limit, hard))
     try:
         res = verify(seed) if cmd == "verify" else score(seed)
     except Refusal as exc:

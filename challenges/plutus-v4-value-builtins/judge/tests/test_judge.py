@@ -55,6 +55,13 @@ class Verify(unittest.TestCase):
         self.assertEqual((code, out["ok"]), (1, False), out)
         self.assertIn("excess thunks", out["detail"])
 
+    def test_the_pass_on_values_by_insert_coin_is_compared_too(self) -> None:
+        for behaviour in ("wrong-digest-by-insertCoin", "lazy-by-insertCoin"):
+            with self.subTest(behaviour), fakes.installed(judge, candidate=behaviour):
+                code, out = fakes.run(judge, "verify")
+                self.assertEqual((code, out["ok"]), (1, False), out)
+                self.assertIn("on Values by insertCoin", out["detail"])
+
     def test_no_seed_and_no_binary_are_infra(self) -> None:
         with fakes.installed(judge):
             with mock.patch.dict(os.environ):
@@ -67,12 +74,23 @@ class Verify(unittest.TestCase):
 
 
 class Score(Outcome):
-    def test_speedup_is_the_ratio_of_the_counts_without_loading(self) -> None:
+    def test_speedup_is_the_ratio_of_the_counts_without_loading_and_building(self) -> None:
         with fakes.installed(judge):
             code, out = fakes.run(judge, "score")
         self.assertEqual(code, 0, out)
-        self.assertEqual(out["metrics"]["speedup"], 2.0)
-        self.assertEqual(out["metrics"]["guard"], "pass")
+        metrics = out["metrics"]
+        self.assertEqual((metrics["speedup"], metrics["guard"]), (2.0, "pass"))
+        self.assertEqual((metrics["instructions"], metrics["reference_instructions"]), (1000, 2000))
+        self.assertEqual((metrics["build_instructions"], metrics["reference_build_instructions"]), (1500, 1500))
+
+    def test_a_dearer_build_is_counted_and_a_cheaper_one_earns_nothing(self) -> None:
+        for behaviour, build, instructions in (("builds-dear", 1800, 1300), ("builds-cheap", 1300, 1000)):
+            with self.subTest(behaviour), fakes.installed(judge, candidate=behaviour):
+                code, out = fakes.run(judge, "score")
+                self.assertEqual(code, 0, out)
+                metrics = out["metrics"]
+                self.assertEqual((metrics["build_instructions"], metrics["instructions"]), (build, instructions))
+                self.assertEqual(metrics["speedup"], round(2000 / instructions, 6))
 
     def test_the_counted_runs_have_room_for_no_collection_and_the_others_ghcs_default(self) -> None:
         area = ["+RTS", "-A256m", "-RTS"]
@@ -80,13 +98,14 @@ class Score(Outcome):
             fakes.run(judge, "verify")
             fakes.run(judge, "score")
         counted = [c for c in seen if c[0] == "valgrind"]
-        # Both programs, with and without repetitions, for the score and each builtin.
+        # Both programs, with the operations and without, for the score and each builtin.
         self.assertEqual(len(counted), 4 * (1 + len(judge.BUILTINS_ALL)))
         for command in counted:
             self.assertEqual(command[-3:], area, command)
             self.assertNotIn("+RTS", command[:-3])
+        self.assertEqual({c[4] for c in counted}, {"bench", "build"})
         others = [c for c in seen if c[0] != "valgrind" and "--machine-readable" not in c]
-        self.assertEqual({c[1] for c in others}, {"digest", "nf", "bench"})
+        self.assertEqual({c[1] for c in others}, {"digest", "nf", "time"})
         for command in others:
             self.assertNotIn("+RTS", command)
 
@@ -106,6 +125,11 @@ class Score(Outcome):
                 with fakes.installed(judge, reference=behaviour):
                     self.assertIn("allocat", self.assert_infra("score"))
 
+    def test_what_a_program_says_it_allocates_is_not_believed(self) -> None:
+        with fakes.installed(judge, candidate="says-it-allocates-1"):
+            code, out = fakes.run(judge, "score")
+        self.assertEqual((code, out["metrics"]["allocated"]), (0, 7000), out)
+
     def test_a_candidate_that_does_no_counted_work_is_refused(self) -> None:
         with fakes.installed(judge, candidate="no-work"):
             self.assert_refused("score")
@@ -121,9 +145,9 @@ class Fault(Outcome):
     HANGS = (
         ("digest-hangs", "verify", "binary", 120),
         ("callgrind-hangs", "score", "valgrind", 300),
-        ("bench-hangs", "score", "binary", 15),
+        ("time-hangs", "score", "binary", 15),
     )
-    FAILURES = (("digest-fails", "verify"), ("callgrind-fails", "score"), ("bench-fails", "score"))
+    FAILURES = (("digest-fails", "verify"), ("callgrind-fails", "score"), ("time-fails", "score"))
 
     def test_candidate_failure_is_a_refusal(self) -> None:
         for behaviour, command in self.FAILURES:
@@ -146,22 +170,28 @@ class Fault(Outcome):
             with self.subTest(behaviour), fakes.installed(judge, candidate=behaviour):
                 with fakes.impatient(judge, "candidate", program) as given:
                     self.assert_refused(command)
-                self.assertEqual(given, [limit])
+                self.assertEqual({*given}, {limit})
 
     def test_reference_hang_is_infra(self) -> None:
         for behaviour, command, program, limit in self.HANGS:
             with self.subTest(behaviour), fakes.installed(judge, reference=behaviour):
                 with fakes.impatient(judge, "reference", program) as given:
                     self.assert_infra(command)
-                self.assertEqual(given, [limit])
+                self.assertEqual({*given}, {limit})
 
     def test_a_time_that_is_none_is_a_fault_of_who_reports_it(self) -> None:
-        for time in ("", "soon", "0", "-0.1", "nan", "inf", r"\377"):
-            with self.subTest(time):
-                with fakes.installed(judge, candidate=f"bench-prints-{time}"):
+        for times in ("", "1", "1 1 1", "soon 1", "0 1", "1 0", "1 -0.1", "nan 1", "1 inf", r"1 \377"):
+            with self.subTest(times):
+                with fakes.installed(judge, candidate=f"time-prints-{times}"):
                     self.assert_refused("score")
-                with fakes.installed(judge, reference=f"bench-prints-{time}"):
+                with fakes.installed(judge, reference=f"time-prints-{times}"):
                     self.assert_infra("score")
+
+    def test_a_program_that_writes_without_end_is_stopped(self) -> None:
+        with fakes.installed(judge, candidate="writes-without-end"):
+            self.assertLess(len(self.assert_refused("score")), 500)
+        with fakes.installed(judge, reference="writes-without-end"):
+            self.assert_infra("score")
 
     def test_the_judges_own_error_is_infra(self) -> None:
         full = OSError(28, "No space left on device")
@@ -188,7 +218,7 @@ class WallGuard(unittest.TestCase):
 
         def times(is_cand: bool) -> float:
             seen.append(is_cand)
-            return 0.8 if is_cand else 1.0
+            return (0.8, 2.4) if is_cand else (1.0, 3.0)
 
         info = self.guard(times)
         bccb, cbbc = [False, True, True, False], [True, False, False, True]
@@ -198,14 +228,19 @@ class WallGuard(unittest.TestCase):
             self.assertEqual(info[name], 0.0)
 
     def test_the_floor_is_0_92_and_a_regression_is_not_tried_again(self) -> None:
-        info = self.guard(lambda is_cand: 1.0 if is_cand else 0.91)
-        self.assertEqual((info["guard"], info["wall_attempts"]), ("regressed", 1))
-        info = self.guard(lambda is_cand: 1.0 if is_cand else 0.93)
-        self.assertEqual((info["guard"], info["wall_attempts"]), ("pass", 1))
+        for reference, guard in ((0.91, "regressed"), (0.93, "pass")):
+            info = self.guard(lambda is_cand: (1.0 if is_cand else reference, 0.0))
+            self.assertEqual((info["guard"], info["wall_attempts"]), (guard, 1))
+
+    def test_the_operations_are_held_to_it_alone_and_with_making_their_values(self) -> None:
+        # 20% slower operations are 5% of the whole; dear Values can hide behind fast operations.
+        for candidate, wall_speedup in (((1.2, 3.0), 0.8333), ((0.5, 4.0), 0.8889)):
+            info = self.guard(lambda is_cand: candidate if is_cand else (1.0, 3.0))
+            self.assertEqual((info["guard"], info["wall_speedup"]), ("regressed", wall_speedup))
 
     def test_noise_is_unstable_after_three_attempts(self) -> None:
         calls = iter(range(10_000))
-        info = self.guard(lambda _: 1.28 if next(calls) % 2 else 0.78)
+        info = self.guard(lambda _: (1.28 if next(calls) % 2 else 0.78, 3.0))
         self.assertEqual((info["guard"], info["wall_attempts"]), ("unstable", 3))
 
     def test_rel_mad(self) -> None:
