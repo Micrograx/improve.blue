@@ -50,8 +50,7 @@ WALL_ATTEMPTS = 3
 # The counted runs' allocation area, not the timed ones'. With GHC's own 4 MB a
 # major garbage collection falls in the counted part on some seeds, by chance,
 # and is worth many times the bar. The counted part starts after a collection
-# and has none while it allocates less than this (the reference: about 85 MB,
-# most of it for the Values that the operations take).
+# and has none while it allocates less than this (the reference: about 30 MB).
 COUNT_AREA = "-A256m"
 # The largest file that a program may write; one that goes on is killed. What it
 # writes to stderr goes to a file. A Callgrind report is under 1 MB.
@@ -61,6 +60,7 @@ VERIFY_TIMEOUT = 120
 CALLGRIND_TIMEOUT = 300
 WALL_TIMEOUT = 15
 
+PASSES = ("", " on Values by pack", " on Values by insertCoin")
 BUILTINS_ALL = (
     "insertCoin",
     "unionValue",
@@ -159,18 +159,81 @@ def _fmt_val(nested: dict[bytes, dict[bytes, int]]) -> str:
     return "NONE" if not entries else ";".join(entries)
 
 
-def _grid_key4(tag: int, i: int) -> bytes:
-    return bytes((tag, (i >> 16) & 0xFF, (i >> 8) & 0xFF, i & 0xFF))
+Content = dict[tuple[bytes, bytes], int]  # a Value: (currency, token) -> amount
 
 
-def _make_grid_map(n_pols: int, toks_per_pol: int, neg_mod: int) -> dict[bytes, dict[bytes, int]]:
-    out: dict[bytes, dict[bytes, int]] = {}
-    for idx in range(n_pols * toks_per_pol):
-        p = _grid_key4(0x67, idx // toks_per_pol)
-        t = _grid_key4(0x6B, idx % toks_per_pol)
-        q = -(idx + 1) if (neg_mod > 0 and idx % neg_mod == 0) else (idx + 1)
-        out.setdefault(p, {})[t] = q
-    return out
+class Program:
+    """The operations of a workload, and what each result holds, worked out here.
+
+    An operation takes results of earlier ones, written "@" and the place. So
+    every Value of the scored run is made by an operation that is counted.
+    `ask` refuses a question that was asked before: the same operation on the same
+    contents. A stored answer would pay there for what no script does.
+    """
+
+    def __init__(self) -> None:
+        self.datas: dict[int, tuple] = {}
+        self.ops: list[tuple[str, tuple[Any, ...]]] = []
+        self.contents: dict[str, Content] = {}
+        self._asked: set[tuple[Any, ...]] = set()
+
+    def _result(self, kind: str, args: tuple[Any, ...]) -> Content | None:
+        """What a result holds, or None if it is no Value."""
+        of = self.contents
+        if kind == "insertCoin":
+            v, c, t, q = args
+            out = {**of[v], (c, t): q}
+        elif kind == "unionValue":
+            out = dict(of[args[0]])
+            for key, q in of[args[1]].items():
+                out[key] = out.get(key, 0) + q
+        elif kind == "scaleValue":
+            out = {key: q * args[0] for key, q in of[args[1]].items()}
+        elif kind in ("keepPolicies", "dropPolicies"):
+            named = {*args[1]}
+            out = {key: q for key, q in of[args[0]].items() if (key[0] in named) == (kind == "keepPolicies")}
+        else:
+            return None
+        return {key: q for key, q in out.items() if q}
+
+    def ask(self, kind: str, *args: Any) -> str | None:
+        """Adds the operation, and gives its result's name; None if it was asked."""
+        operands = [frozenset(self.contents[a].items()) if isinstance(a, str) else a for a in args]
+        if kind == "unionValue":  # either way round
+            operands = [frozenset(operands)]
+        elif kind in ("keepPolicies", "dropPolicies"):  # in any order
+            operands[1] = frozenset(operands[1])
+        question = (kind, *(tuple(a) if isinstance(a, list) else a for a in operands))
+        if question in self._asked:
+            return None
+        self._asked.add(question)
+        self.ops.append((kind, args))
+        name = f"@{len(self.ops) - 1}"
+        content = self._result(kind, args)
+        if content is not None:
+            self.contents[name] = content
+        return name
+
+    def decode(self, nested: dict[bytes, dict[bytes, int]]) -> str:
+        """unValueData of a Value's Data. It answers valueData of the Value too."""
+        did = len(self.datas) + 1
+        self.datas[did] = _canonical_data_from_map(nested)
+        content = {(c, t): q for c, inner in nested.items() for t, q in inner.items()}
+        name = self.ask("unValueData", did)
+        self.contents[name] = content
+        self._asked.add(("valueData", frozenset(content.items())))
+        return name
+
+    def policies(self, name: str) -> list[bytes]:
+        return sorted({c for c, _ in self.contents[name]})
+
+
+# The entries of a Value, from and to. The i-th operation of a kind takes one of
+# TAKEN[i]: every seed has the same sizes, so that its count is much the same.
+SMALL, MEDIUM, LARGE = (1, 24), (25, 110), (111, 420)
+TAKEN = (MEDIUM, SMALL, LARGE, MEDIUM, SMALL, LARGE, SMALL, MEDIUM, LARGE, SMALL, MEDIUM)
+# Scaling leaves an amount alone that is over this: a script's fit in 64 bits.
+MAX_SCALED = 1 << 58
 
 
 def generate_workload(seed: int, include_adversarial: bool) -> dict[str, Any]:
@@ -180,166 +243,177 @@ def generate_workload(seed: int, include_adversarial: bool) -> dict[str, Any]:
     # Policy pool: empty (lovelace) + salted 28-byte currency symbols
     policies = [b""] + [_rand_bytes(rng, 28) for _ in range(79)]
     tokens = [b""] + [_rand_bytes(rng, rng.randint(1, 32)) for _ in range(39)]
-
     vals: dict[int, dict[bytes, dict[bytes, int]]] = {}
-    gen_vals: dict[int, tuple[int, int, int]] = {}
-    datas: dict[int, tuple] = {}
-    arrs: dict[int, list[bytes]] = {}
-    ops: list[tuple[str, tuple[Any, ...]]] = []
+    arrs = {aid: [_rand_bytes(rng, 16) for _ in range(256)] for aid in range(1, 5)}
+    prog = Program()
+    ask, contents = prog.ask, prog.contents
 
-    # Base values spanning small, medium, large, non-negative, and mixed-sign shapes
-    vals[0] = {}
-    for vid in range(1, 9):
-        vals[vid] = _make_value_map(rng, policies, tokens, n_pols=4, max_toks=4, allow_neg=True)
-    for vid in range(9, 17):
-        vals[vid] = _make_value_map(rng, policies, tokens, n_pols=16, max_toks=6, allow_neg=True)
-    for vid in range(17, 23):
-        vals[vid] = _make_value_map(rng, policies, tokens, n_pols=48, max_toks=8, allow_neg=True)
-    # Strictly non-negative values for valueContains & clean negative-drop chains
-    for vid in range(23, 29):
-        vals[vid] = _make_value_map(rng, policies, tokens, n_pols=12, max_toks=5, allow_neg=False)
+    # --- 1. unValueData: the 17 Values that all others come from ---
+    def wallet(n_pols: int, max_toks: int, allow_neg: bool = True) -> str:
+        return prog.decode(_make_value_map(rng, policies, tokens, n_pols, max_toks, allow_neg))
 
-    # Compact DEFVAL_GEN scaling grid (m=8, 32, 128, 256 policies) for asymptotic O(p log m) / O(log m) coverage
-    for gid, (np_, nt_, nm_) in ((30, (8, 4, 5)), (31, (32, 4, 5)), (32, (128, 4, 5)), (33, (256, 4, 5))):
-        gen_vals[gid] = (np_, nt_, nm_)
-        vals[gid] = _make_grid_map(np_, nt_, nm_)
+    def utxo(n_pols: int) -> str:
+        # Lovelace, alone under the empty policy, and nothing negative (CIP-0168 "A Note on Lovelace").
+        nested = _make_value_map(rng, policies[1:], tokens, n_pols, 4, allow_neg=False)
+        return prog.decode({**nested, b"": {b"": rng.randint(1_500_000, 50_000_000)}})
 
-    # Dedicated realistic nonnegative lovelace-bearing UTxOs (CIP-0168 "A Note on Lovelace"):
-    # non-ADA entries draw strictly from non-empty policies so the empty policy contains
-    # exclusively {b"": lovelace_amount} with strictly positive quantities.
-    non_ada_policies = policies[1:]
-    for vid, npols in ((34, 4), (35, 12), (36, 24), (37, 48)):
-        utxo = _make_value_map(rng, non_ada_policies, tokens, n_pols=npols, max_toks=4, allow_neg=False)
-        utxo[b""] = {b"": rng.randint(1_500_000, 50_000_000)}
-        vals[vid] = utxo
+    small = [wallet(4, 4) for _ in range(4)]
+    medium = [wallet(16, 6) for _ in range(4)]
+    large = wallet(48, 8)
+    positive = [wallet(12, 5, allow_neg=False) for _ in range(2)]
+    utxos = [utxo(n) for n in (4, 12, 24, 48)]
+    # Two Values of 128 policies with two tokens each, whose sum has 256.
+    grid_policies = [_rand_bytes(rng, 28) for _ in range(256)]
+    halves = [
+        prog.decode(
+            {
+                c: {t: rng.randint(1, 10**12) * (-1 if (i + j) % 5 == 0 else 1) for j, t in enumerate(rng.sample(tokens, 2))}
+                for i, c in enumerate(half)
+            }
+        )
+        for half in (grid_policies[:128], grid_policies[128:])
+    ]
 
-    # Canonical Data blobs for unValueData
-    for did in range(1, 13):
-        datas[did] = _canonical_data_from_map(vals[did + 4])
+    # --- 2. The same shape with 256, 32 and 8 policies, and sums of UTxOs ---
+    grid = {128: halves[0], 256: ask("unionValue", *halves)}
+    for m, n in ((128, 32), (32, 8)):
+        grid[n] = ask("keepPolicies", grid[m], rng.sample(grid_policies[:n], n))
+    parts = [(utxos[0], utxos[1]), (utxos[2], positive[0]), (utxos[3], positive[1]), (positive[0], positive[1])]
+    sums = [ask("unionValue", a, b) for a, b in parts]
 
-    # Arrays for multiIndexArray (128-256 elements for contiguous + GHC.Compact scattered workloads)
-    for aid in range(1, 5):
-        arrs[aid] = [_rand_bytes(rng, 16) for _ in range(256)]
+    # Values that later operations take, the latest ones last.
+    pool = [*small, *medium, large, *positive, *utxos, grid[32], grid[128], *sums]
 
-    # Pick guaranteed existing entries for hits, deletions, and sign flips on every seed
-    def _first_entry(vid: int) -> tuple[bytes, bytes, int]:
-        c = sorted(vals[vid])[0]
-        t = sorted(vals[vid][c])[0]
-        return c, t, vals[vid][c][t]
+    def draw(i: int, attempt: int, fits: Callable[[Content], bool] = bool) -> str:
+        """One of the pool, of the size for `i`, half the time a late one. After
+        some attempts it may have any size."""
+        low, high = TAKEN[i % len(TAKEN)]
+        fitting = [n for n in pool if fits(contents[n])]
+        sized = [n for n in fitting if attempt < 50 and low <= len(contents[n]) <= high] or fitting
+        return rng.choice(sized[-8:] if rng.random() < 0.5 else sized)
 
-    # --- Scored workload ops (weighted toward regressed PV11 mutators + Batch 7 + accessors) ---
-    # 1. insertCoin (24 ops: guaranteed existing delete, pos->neg, neg->pos, plus salted mix)
-    c_del, t_del, _ = _first_entry(1)
-    c_pos, t_pos, _ = _first_entry(23)  # strictly positive
-    ops.append(("insertCoin", (1, c_del, t_del, 0)))              # guaranteed deletion
-    ops.append(("insertCoin", (23, c_pos, t_pos, -777)))          # guaranteed pos -> neg sign flip
-    vals[29] = {policies[2]: {tokens[2]: -500}}
-    ops.append(("insertCoin", (29, policies[2], tokens[2], 500))) # guaranteed neg -> pos sign flip
-    ops.append(("insertCoin", (33, _grid_key4(0x67, 128), _grid_key4(0x6B, 2), 99)))  # large-map insert
-    for i in range(20):
-        vid = rng.randint(1, 22)
-        c = rng.choice(policies[:32])
-        t = rng.choice(tokens[:20])
-        if i % 6 == 0:
-            q = 0
-        elif i % 3 == 0:
-            q = -rng.randint(1, 10**12)
-        else:
+    def ask_all(fixed: list[tuple[Any, ...]], drawn: list[Callable[[int], tuple[Any, ...]]]) -> None:
+        """Asks the fixed questions, and then the drawn ones, in any order. Each of
+        those is drawn until it is a new one."""
+        rng.shuffle(fixed)
+        rng.shuffle(drawn)
+        for question in [lambda _, q=q: q for q in fixed] + drawn:
+            name = next(filter(None, (ask(*question(attempt)) for attempt in range(1000))), None)
+            if name is None:
+                raise InfraError("the workload has no new question to ask")
+            if name in contents and 1 <= len(contents[name]) <= LARGE[1]:
+                pool.append(name)
+
+    def an_entry(name: str) -> tuple[bytes, bytes]:
+        return rng.choice(sorted(contents[name]))
+
+    # --- 3. Operations that make Values, in any order, so that they form chains ---
+    def insert(i: int) -> Callable[[int], tuple[Any, ...]]:
+        def question(attempt: int) -> tuple[Any, ...]:
+            v = draw(i, attempt)
+            c, t = an_entry(v)
             q = rng.randint(1, 10**12)
-        ops.append(("insertCoin", (vid, c, t, q)))
+            if i % 6 == 0:  # delete
+                return "insertCoin", v, c, t, 0
+            if i % 6 == 1:  # the other sign
+                return "insertCoin", v, c, t, -q if contents[v][c, t] > 0 else q
+            if i % 6 == 2:  # a policy that is there
+                return "insertCoin", v, c, rng.choice(tokens), q
+            return "insertCoin", v, rng.choice(policies), rng.choice(tokens), 0 if i == 3 else q if i % 3 else -q
 
-    # 2. unionValue (20 ops: small+small, med+med, large+small, large+large)
-    for _ in range(20):
-        a = rng.randint(1, 22)
-        b = rng.randint(1, 22)
-        ops.append(("unionValue", (a, b)))
+        return question
 
-    # 3. unValueData (16 ops: canonical Data trees)
-    for i in range(16):
-        ops.append(("unValueData", ((i % 12) + 1,)))
+    def union(i: int) -> Callable[[int], tuple[Any, ...]]:
+        return lambda attempt: ("unionValue", draw(i, attempt), draw(3 * i + 1, attempt))
 
-    # 4. scaleValue (16 ops: positive, negative, zero)
-    for i in range(16):
-        vid = rng.randint(1, 22)
-        scalar = 0 if i == 0 else (-rng.randint(1, 17) if i % 2 == 1 else rng.randint(1, 17))
-        ops.append(("scaleValue", (scalar, vid)))
+    def scale(i: int) -> Callable[[int], tuple[Any, ...]]:
+        def question(attempt: int) -> tuple[Any, ...]:
+            v = draw(i, attempt, lambda content: 0 < max(map(abs, content.values()), default=0) <= MAX_SCALED)
+            return "scaleValue", 0 if i == 0 else rng.randint(1, 17) * (-1) ** i, v
 
-    # 5. keepPolicies & dropPolicies (12 each, incl. O(p log m) scaling across m=8,32,128,256 with fixed p=4)
-    grid_filter = [_grid_key4(0x67, 0), _grid_key4(0x67, 3), _grid_key4(0x67, 7), _grid_key4(0x67, 999)]
-    for kind in ("keepPolicies", "dropPolicies"):
-        for gid in (30, 31, 32, 33):
-            ops.append((kind, (gid, list(grid_filter))))
-        for i in range(8):
-            vid = 17 + (i % 6) if i % 2 == 0 else rng.randint(1, 16)
-            k_ids = rng.randint(1, 12)
-            flist = [rng.choice(policies) for _ in range(k_ids)]
-            ops.append((kind, (vid, flist)))
+        return question
 
-    # 6. policies, assetCount, accessors (defeats strict lazy-recompute cache omission), lookupCoin, valueContains, valueData, multiIndexArray
-    for i in range(8):
-        vid = rng.randint(1, 22)
-        ops.append(("policies", (vid,)))
-        ops.append(("assetCount", (vid,)))
-        ops.append(("accessors", (30 + (i % 4) if i < 4 else vid,)))
-    # Guaranteed lookupCoin hits (small + large m=256) + salted lookups
-    c_hit, t_hit, _ = _first_entry(9)
-    ops.append(("lookupCoin", (9, c_hit, t_hit)))
-    ops.append(("lookupCoin", (33, _grid_key4(0x67, 255), _grid_key4(0x6B, 3))))
-    for _ in range(10):
-        vid = rng.randint(1, 22)
-        ops.append(("lookupCoin", (vid, rng.choice(policies[:32]), rng.choice(tokens[:20]))))
-    for _ in range(8):
-        ops.append(("valueContains", (rng.randint(23, 28), rng.randint(23, 28))))
-    for _ in range(8):
-        ops.append(("valueData", (rng.randint(1, 20),)))
-    for i in range(12):
-        aid = (i % 4) + 1
-        idxs = [rng.randint(0, len(arrs[aid]) - 1) for _ in range(rng.randint(4, 64))]
-        ops.append(("multiIndexArray", (aid, idxs)))
-    # Scattered-list multiIndexArray ops (GHC.Compact variable-stride gaps, matching upstream
-    # Benchmarks/Arrays.hs Note [Scattered index lists] cache-adversarial workload).
-    for aid, count in ((1, 64), (2, 128), (3, 256), (4, 512)):
-        idxs = [rng.randint(0, len(arrs[aid]) - 1) for _ in range(count)]
-        ops.append(("multiIndexArrayScattered", (aid, idxs)))
+    def filtered(kind: str, i: int) -> Callable[[int], tuple[Any, ...]]:
+        def question(attempt: int) -> tuple[Any, ...]:
+            v = draw(i, attempt)
+            known = prog.policies(v)
+            some = [rng.choice(known if rng.random() < 0.3 else policies) for _ in range(rng.randint(1, 12))]
+            return kind, v, some
 
-    # CIP-0168 "A Note on Lovelace" hot paths on dedicated nonnegative lovelace-bearing UTxOs
-    # (exact {b"": lovelace} under empty policy + guaranteed existing protocol policy hit).
-    for vid in (34, 35, 36, 37):
-        ops.append(("lookupCoin", (vid, b"", b"")))
-        ops.append(("dropPolicies", (vid, [b""])))
-    for vid in (34, 37):
-        proto_pol = sorted(p for p in vals[vid] if p)[0]
-        ops.append(("insertCoin", (vid, b"", b"", 0)))
-        ops.append(("insertCoin", (vid, b"", b"", 2_500_000)))
-        ops.append(("keepPolicies", (vid, [b"", proto_pol])))
+        return question
 
+    # Four policies of 8, 32, 128 and 256: O(p log m).
+    four = [*rng.sample(grid_policies[:8], 3), _rand_bytes(rng, 28)]
+    fixed: list[tuple[Any, ...]] = [(kind, v, four) for kind in ("keepPolicies", "dropPolicies") for v in grid.values()]
+    # Lovelace (CIP-0168), and one policy of a protocol beside it.
+    fixed += [("dropPolicies", v, [b""]) for v in utxos]
+    for v in (utxos[0], utxos[3]):
+        fixed.append(("keepPolicies", v, [b"", prog.policies(v)[1]]))
+        fixed += [("insertCoin", v, b"", b"", q) for q in (0, 2_500_000)]
+    fixed.append(("insertCoin", grid[256], *an_entry(grid[256]), 99))
+    drawn = [insert(i) for i in range(23)] + [union(i) for i in range(15)] + [scale(i) for i in range(16)]
+    drawn += [filtered(kind, i) for kind in ("keepPolicies", "dropPolicies") for i in range(8)]
+    ask_all(fixed, drawn)
+
+    # --- 4. Operations that read Values, in any order ---
+    def positives(content: Content) -> bool:
+        return bool(content) and min(content.values()) > 0
+
+    def lookup(i: int) -> Callable[[int], tuple[Any, ...]]:
+        def question(attempt: int) -> tuple[Any, ...]:
+            v = draw(i, attempt)
+            c, t = an_entry(v) if i % 2 else (rng.choice(policies), rng.choice(tokens))
+            return "lookupCoin", v, c, t
+
+        return question
+
+    fixed = [("accessors", v) for v in grid.values()]
+    fixed.append(("lookupCoin", grid[256], *an_entry(grid[256])))
+    fixed += [("lookupCoin", v, b"", b"") for v in utxos]
+    fixed += [("valueContains", whole, part) for whole, (part, _) in zip(sums, parts, strict=True)]
+    # 4 to 64 places of an array, and scattered lists of more (GHC.Compact variable-stride gaps, matching
+    # upstream Benchmarks/Arrays.hs Note [Scattered index lists] cache-adversarial workload).
+    arrays = [("multiIndexArray", i % 4 + 1, rng.randint(4, 64)) for i in range(12)]
+    arrays += [("multiIndexArrayScattered", aid, 32 << aid) for aid in arrs]
+    fixed += [(kind, aid, [rng.randrange(256) for _ in range(count)]) for kind, aid, count in arrays]
+    drawn = [
+        lambda n, k=kind, i=i: (k, draw(i, n))
+        for kind, count in (("policies", 8), ("assetCount", 8), ("valueData", 8), ("accessors", 4))
+        for i in range(count)
+    ]
+    drawn += [lookup(i) for i in range(11)]
+    drawn += [lambda n, i=i: ("valueContains", draw(i, n, positives), draw(i + 1, n, positives)) for i in range(4)]
+    ask_all(fixed, drawn)
+
+    datas, ops = prog.datas, prog.ops
     if include_adversarial:
         # --- Bookkeeping chains: guaranteed BOTH passing (drops only neg policy) AND failing (neg remains) ---
-        for i in range(3):
-            vid = 23 + i  # non-negative base
+        for i, v in enumerate((positive[0], positive[1], utxos[1])):  # non-negative base
             p_neg = policies[50 + i]  # distinct policy guaranteed not to leave other negatives
             t_tok = tokens[1 + i]
             # Passing chain: insert neg into p_neg, drop p_neg -> 0 negatives -> valueContains succeeds!
-            ops.append(("chainNegFilter", (vid, p_neg, t_tok, -42, p_neg)))
+            ops.append(("chainNegFilter", (v, p_neg, t_tok, -42, p_neg)))
             # Failing chain: insert neg into p_neg, drop a different policy -> neg remains -> valueContains fails!
-            ops.append(("chainNegFilter", (vid, p_neg, t_tok, -42, policies[60 + i])))
+            ops.append(("chainNegFilter", (v, p_neg, t_tok, -42, policies[60 + i])))
 
         # --- Explicit empty-list vs singleton-empty-bytestring encoding check (Seed 81 regression) ---
-        ops.append(("keepPolicies", (9, [])))
-        ops.append(("keepPolicies", (9, [b""])))
-        ops.append(("dropPolicies", (9, [])))
-        ops.append(("dropPolicies", (9, [b""])))
+        nine = medium[0]
+        ops.append(("keepPolicies", (nine, [])))
+        ops.append(("keepPolicies", (nine, [b""])))
+        ops.append(("dropPolicies", (nine, [])))
+        ops.append(("dropPolicies", (nine, [b""])))
 
         # --- Signed 128-bit & key-length boundaries ---
         p1, t1 = policies[1], tokens[1]
         bad_key_33 = _rand_bytes(rng, MAX_KEY_LEN + 1)
+        vals[0] = {}
         ops.append(("insertCoin", (0, p1, t1, MIN_QTY)))
         ops.append(("insertCoin", (0, p1, t1, MAX_QTY)))
         ops.append(("insertCoin", (0, p1, t1, MAX_QTY + 1)))     # overflow reject
         ops.append(("insertCoin", (0, p1, t1, MIN_QTY - 1)))     # underflow reject
         ops.append(("insertCoin", (0, bad_key_33, t1, 5)))       # >32B currency reject
         ops.append(("insertCoin", (0, p1, bad_key_33, 5)))       # >32B token reject
-        ops.append(("lookupCoin", (1, bad_key_33, t1)))          # lookup >32B -> 0
+        ops.append(("lookupCoin", (small[0], bad_key_33, t1)))          # lookup >32B -> 0
 
         # Boundary Values for overflow & cancellation
         vals[100] = {p1: {t1: MAX_QTY}}
@@ -354,7 +428,7 @@ def generate_workload(seed: int, include_adversarial: bool) -> dict[str, Any]:
         # valueContains rejects negative values
         vals[104] = {p1: {t1: -1}}
         ops.append(("valueContains", (104, 0)))                  # reject (first neg)
-        ops.append(("valueContains", (23, 104)))                 # reject (second neg)
+        ops.append(("valueContains", (positive[0], 104)))                 # reject (second neg)
 
         # valueDataMaxSize = 40_000 (accepted) vs 40_001 (rejected)
         ops.append(("valueDataBoundary", (VALUE_DATA_MAX_SIZE,)))
@@ -363,10 +437,10 @@ def generate_workload(seed: int, include_adversarial: bool) -> dict[str, Any]:
         # policyFilterMaxIds = 256 (accepted) vs 257 (rejected, incl. duplicates & >32B)
         p256 = [p1] * (POLICY_FILTER_MAX_IDS - 1) + [bad_key_33]
         p257 = [p1] * POLICY_FILTER_MAX_IDS + [bad_key_33]
-        ops.append(("keepPolicies", (9, p256)))
-        ops.append(("keepPolicies", (9, p257)))                  # reject (>256)
-        ops.append(("dropPolicies", (9, p256)))
-        ops.append(("dropPolicies", (9, p257)))                  # reject (>256)
+        ops.append(("keepPolicies", (nine, p256)))
+        ops.append(("keepPolicies", (nine, p257)))                  # reject (>256)
+        ops.append(("dropPolicies", (nine, p256)))
+        ops.append(("dropPolicies", (nine, p257)))                  # reject (>256)
 
         # multiIndexArray boundaries: 1024 ok, 1025 reject, -1, len, empty, and > Int64 bounds
         ops.append(("multiIndexArray", (1, [0] * MAX_INDEX_COUNT)))
@@ -410,18 +484,13 @@ def generate_workload(seed: int, include_adversarial: bool) -> dict[str, Any]:
             datas[idx] = mnode
             ops.append(("unValueData", (idx,)))
 
-    return {"vals": vals, "gen_vals": gen_vals, "datas": datas, "arrs": arrs, "ops": ops}
+    return {"vals": vals, "datas": datas, "arrs": arrs, "ops": ops}
 
 
 def write_workload_file(wl: dict[str, Any], path: pathlib.Path) -> None:
     lines: list[str] = ["# Generated by judge/judge.py"]
-    gen_vals = wl.get("gen_vals", {})
     for vid in sorted(wl["vals"]):
-        if vid in gen_vals:
-            np_, nt_, nm_ = gen_vals[vid]
-            lines.append(f"DEFVAL_GEN {vid} {np_} {nt_} {nm_}")
-        else:
-            lines.append(f"DEFVAL {vid} {_fmt_val(wl['vals'][vid])}")
+        lines.append(f"DEFVAL {vid} {_fmt_val(wl['vals'][vid])}")
     for did in sorted(wl["datas"]):
         lines.append(f"DEFDATA {did} {_enc_data(wl['datas'][did])}")
     for aid in sorted(wl["arrs"]):
@@ -501,14 +570,15 @@ def _parse_nf(line: str) -> tuple[int, int] | None:
 
 
 def _callgrind_ir(
-    exe: pathlib.Path, wl_path: pathlib.Path, mode: str, reps: int, filt: str = "all", *, is_ref: bool = False
+    exe: pathlib.Path, wl_path: pathlib.Path, reps: int, twice: str | None = None, *, is_ref: bool = False
 ) -> int:
-    """The instructions of a whole run of the harness in `mode`: "bench" or "build"."""
+    """The instructions of a whole run of the harness, with every operation of the
+    builtin `twice` run two times."""
     with tempfile.NamedTemporaryFile(suffix=".cg") as report:
         cmd = ["valgrind", "--tool=callgrind", f"--callgrind-out-file={report.name}"]
-        cmd += [str(exe), mode, str(wl_path), str(reps)]
-        if filt != "all":
-            cmd.append(filt)
+        cmd += [str(exe), "bench", str(wl_path), str(reps)]
+        if twice:
+            cmd.append(twice)
         cmd += ["+RTS", COUNT_AREA, "-RTS"]
         _run(cmd, exe, CALLGRIND_TIMEOUT, is_ref)
         m = re.search(rb"^(?:summary|totals):\s+(\d+)", pathlib.Path(report.name).read_bytes(), re.M)
@@ -517,14 +587,12 @@ def _callgrind_ir(
     return int(m.group(1))
 
 
-def _rts_figure(
-    exe: pathlib.Path, wl_path: pathlib.Path, mode: str, reps: int, name: str, *, is_ref: bool = False
-) -> int:
+def _rts_figure(exe: pathlib.Path, wl_path: pathlib.Path, reps: int, name: str, *, is_ref: bool = False) -> int:
     """One figure of GHC's own statistics for a run with the counted runs' setting.
     GHC writes them to a file of the judge's, which no code of a candidate knows."""
     with tempfile.NamedTemporaryFile(suffix=".rts") as stats:
         rts = ["+RTS", COUNT_AREA, f"-t{stats.name}", "--machine-readable", "-RTS"]
-        _run([str(exe), mode, str(wl_path), str(reps), *rts], exe, WALL_TIMEOUT, is_ref)
+        _run([str(exe), "bench", str(wl_path), str(reps), *rts], exe, WALL_TIMEOUT, is_ref)
         text = pathlib.Path(stats.name).read_text(encoding="utf-8", errors="replace")
     m = re.search(rf'\("{re.escape(name)}", "(\d+)"\)', text)
     if not m:
@@ -533,49 +601,36 @@ def _rts_figure(
 
 
 class Cost(NamedTuple):
-    """What the operations cost both programs, and what `build` runs cost, whole."""
+    """What the operations cost both programs."""
 
     reference: int
     candidate: int
-    reference_build: int
-    candidate_build: int
 
 
-def _cost(measure: Callable[..., int]) -> Cost:
-    """`measure(exe, mode, reps, is_ref=)` for the operations alone.
+def _cost(what: str, measure: Callable[..., int]) -> Cost:
+    """`measure(exe, reps, is_ref=)`, without what a run costs that does no operation.
 
-    In every repetition the harness makes the Values that an operation takes, and
-    then runs it (`bench`); `build` only makes them. Making them costs several
-    times what the operations do, and `pack`, which makes them, is no builtin. So
-    the reference's `build` run is taken off its `bench` run, and off the
-    candidate's, whose own dearer way to make them is thus counted in full. A
-    cheaper one is worth nothing by itself: then its own `build` run is taken off.
+    Such a run starts the program and reads the workload into plain data, and no
+    code of a candidate runs in it. Nothing else is taken off. So whatever a
+    candidate does for its operations is paid for, in whichever of them it is done.
     """
-    runs = {}
-    for exe, is_ref in ((REF_BIN, True), (CAND_BIN, False)):
-        for mode in ("build", "bench"):
-            runs[mode, is_ref] = measure(exe, mode, CALLGRIND_REPS, is_ref=is_ref)
-    build_ref, build_cand = runs["build", True], runs["build", False]
-    return Cost(
-        reference=runs["bench", True] - build_ref,
-        candidate=runs["bench", False] - min(build_ref, build_cand),
-        reference_build=build_ref,
-        candidate_build=build_cand,
-    )
+    spent = []
+    for role, exe, is_ref in (("reference", REF_BIN, True), ("candidate", CAND_BIN, False)):
+        spent.append(measure(exe, CALLGRIND_REPS, is_ref=is_ref) - measure(exe, 0, is_ref=is_ref))
+        if spent[-1] <= 0:
+            raise _fault(is_ref)(f"the operations cost the {role} no {what}: {spent[-1]}")
+    return Cost(*spent)
 
 
-def _wall_seconds(
-    exe: pathlib.Path, wl_path: pathlib.Path, reps: int, *, is_ref: bool = False
-) -> tuple[float, float]:
-    """The seconds of the operations, and of making their Values."""
+def _wall_seconds(exe: pathlib.Path, wl_path: pathlib.Path, reps: int, *, is_ref: bool = False) -> float:
     out = _run([str(exe), "time", str(wl_path), str(reps)], exe, WALL_TIMEOUT, is_ref)
     try:
-        ops, build = map(float, out.split())
+        seconds = float(out)
     except ValueError:
-        ops = build = math.nan
-    if not (0 < ops < math.inf and 0 < build < math.inf):
-        raise _fault(is_ref)(f"{exe.name} printed no times: {out[-100:]!r}")
-    return ops, build
+        seconds = math.nan
+    if not 0 < seconds < math.inf:
+        raise _fault(is_ref)(f"{exe.name} printed no time: {out[-100:]!r}")
+    return seconds
 
 
 # ---------------------------------------------------------------------------
@@ -590,16 +645,12 @@ def rel_mad(xs: list[float]) -> float:
 
 
 def run_paired_wall_guard(
-    measure_once: Callable[[bool], tuple[float, float]],
+    measure_once: Callable[[bool], float],
     blocks: int,
     max_dispersion: float,
     max_attempts: int = WALL_ATTEMPTS,
 ) -> dict[str, Any]:
     """Run mirrored BCCB/CBBC paired wall-time blocks.
-
-    `measure_once(is_candidate)` gives the seconds of the operations and those of
-    making their Values. A block's ratio is the candidate's worse one: of the
-    operations alone, or with the making. The spreads are the operations'.
 
     Retries only unstable measurements (dispersion > max_dispersion). The first
     stable measurement decides pass vs regressed so a regression cannot be
@@ -626,20 +677,14 @@ def run_paired_wall_guard(
                 if k % 4 in (0, 3)
                 else [True, False, False, True]
             )
-            b_blk: list[tuple[float, float]] = []
-            c_blk: list[tuple[float, float]] = []
+            b_blk: list[float] = []
+            c_blk: list[float] = []
             for is_cand in order:
-                (c_blk if is_cand else b_blk).append(measure_once(is_cand))
-            b_ops, c_ops = ([ops for ops, _ in blk] for blk in (b_blk, c_blk))
-            b_sum, c_sum = ([ops + build for ops, build in blk] for blk in (b_blk, c_blk))
-            ratios.append(
-                max(
-                    statistics.median(c_ops) / statistics.median(b_ops),
-                    statistics.median(c_sum) / statistics.median(b_sum),
-                )
-            )
-            all_b.extend(b_ops)
-            all_c.extend(c_ops)
+                t = measure_once(is_cand)
+                (c_blk if is_cand else b_blk).append(t)
+            ratios.append(statistics.median(c_blk) / statistics.median(b_blk))
+            all_b.extend(b_blk)
+            all_c.extend(c_blk)
         g = statistics.geometric_mean(ratios)
         cross = max(abs(r / g - 1.0) for r in ratios)
         mad_c = rel_mad(all_c)
@@ -691,8 +736,9 @@ def _compare_verify_outputs(
     cand_dig: list[str],
     wl_path: pathlib.Path,
 ) -> dict[str, Any]:
-    # The harness goes through the operations once for each way to make their Values.
-    ops = [(f"{kind}{how}", args) for how in ("", " on Values by insertCoin") for kind, args in wl["ops"]]
+    # The harness goes through the operations three times: as in the score, and once
+    # for each way to make their Values from the entries.
+    ops = [(f"{kind}{how}", args) for how in PASSES for kind, args in wl["ops"]]
     if len(ref_dig) != len(ops):
         raise InfraError(f"reference emitted {len(ref_dig)} digest lines for {len(ops)} ops")
     ref_bad = [
@@ -757,7 +803,7 @@ def _compare_verify_outputs(
     return {
         "ok": True,
         "detail": (
-            f"all {len(wl['ops'])} ops matched in both passes ({len(ok_indices)} ok + {n_err} expected "
+            f"all {len(wl['ops'])} ops matched in all three passes ({len(ok_indices)} ok + {n_err} expected "
             f"rejections), invariants and HeapWalk clean"
         ),
     }
@@ -779,23 +825,20 @@ def score(seed: int) -> dict[str, Any]:
         wl_path = pathlib.Path(td) / "score.wl"
         write_workload_file(wl, wl_path)
 
-        def instructions(exe: pathlib.Path, mode: str, reps: int, *, is_ref: bool, filt: str = "all") -> int:
-            return _callgrind_ir(exe, wl_path, mode, reps, filt, is_ref=is_ref)
+        def instructions(exe: pathlib.Path, reps: int, twice: str | None = None, *, is_ref: bool) -> int:
+            return _callgrind_ir(exe, wl_path, reps, twice, is_ref=is_ref)
 
-        def allocation(exe: pathlib.Path, mode: str, reps: int, *, is_ref: bool) -> int:
-            return _rts_figure(exe, wl_path, mode, reps, "bytes allocated", is_ref=is_ref)
+        def allocation(exe: pathlib.Path, reps: int, *, is_ref: bool) -> int:
+            return _rts_figure(exe, wl_path, reps, "bytes allocated", is_ref=is_ref)
 
-        ir, allocated = _cost(instructions), _cost(allocation)
-        for what, cost in (("instructions", ir), ("bytes allocated", allocated)):
-            for role, spent, is_ref in (("reference", cost.reference, True), ("candidate", cost.candidate, False)):
-                if spent <= 0:
-                    raise _fault(is_ref)(f"the operations cost the {role} no {what}: {spent}")
+        ir, allocated = _cost("instructions", instructions), _cost("bytes allocated", allocation)
 
         per_builtin: dict[str, dict[str, Any]] = {}
         if os.environ.get("CB_PER_BUILTIN") == "1":
             for b in BUILTINS_ALL:
-                one = _cost(functools.partial(instructions, filt=b))
-                if one.reference > 0 and one.candidate > 0:
+                with_more = _cost("instructions", functools.partial(instructions, twice=b))
+                one = Cost(*(more - once for more, once in zip(with_more, ir, strict=True)))
+                if min(one) > 0:
                     per_builtin[b] = {
                         "reference_ir": one.reference,
                         "candidate_ir": one.candidate,
@@ -815,8 +858,6 @@ def score(seed: int) -> dict[str, Any]:
             "speedup": round(ir.reference / ir.candidate, 6),
             "instructions": ir.candidate,
             "reference_instructions": ir.reference,
-            "build_instructions": ir.candidate_build,
-            "reference_build_instructions": ir.reference_build,
             "allocated": allocated.candidate,
             "reference_allocated": allocated.reference,
             **wall_info,

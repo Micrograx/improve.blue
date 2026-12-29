@@ -6,21 +6,24 @@
 -- | Deterministic line-based workload loader and operation model for
 -- PlutusCore.Value and PlutusCore.Arrays builtins.
 --
--- What it loads is plain data: a Value is a map of its entries ('Entries').
+-- What it loads is plain data: 'Data', byte strings and integers. A Value that an
+-- operation takes is the result of an earlier operation, by its place in the list.
+-- Only verify's own cases take some from their entries ('Entries') as well.
 -- This module imports neither PlutusCore.Value nor PlutusCore.Arrays, so no code
 -- of a candidate has touched anything that is loaded.
 --
 -- Wire format (UTF-8 lines, '#' comments and blank lines ignored):
 --   DEFVAL     <id> <entries>                    entries = 'NONE' or ';' separated c:t=q (c,t hex or '_' for empty bytes),
 --                                                each c:t once and no q = 0
---   DEFVAL_GEN <id> <nPols> <toksPerPol> <negM>  synthesizes canonical multi-asset Value for scaling probes
 --   DEFDATA    <id> <tokens...>                  prefix tree: I <int> | B <hex|_> | M <n> k v ... | L <n> ... | C <tag> <n> ...
 --   DEFARR     <id> <items>                      'NONE' or ',' separated hex ByteStrings ('_' = empty bytes)
---   OP         <builtin> <args...>               builtin operations referencing defined ids
+--   OP         <builtin> <args...>               builtin operations referencing defined ids; a Value is '@' and
+--                                                the place of an earlier OP, from 0, or the id of a DEFVAL
 --                                                ('multiIndexArrayScattered' builds a GHC.Compact
 --                                                scattered index list matching Benchmarks/Arrays.hs)
 module Workload
   ( Op (..)
+  , Operand (..)
   , Entries
   , opName
   , loadWorkload
@@ -48,8 +51,13 @@ import PlutusCore.Data (Data (..))
 -- amounts. No currency is without tokens, and no amount is zero.
 type Entries = Map ByteString (Map ByteString Integer)
 
--- | An operation on Values given as @v@: 'Entries' in the workload, and
--- PlutusCore.Value's own type once they have been made from those.
+-- | Where an operation's Value comes from.
+data Operand
+  = ResultOf !Int
+  | Given !Entries
+
+-- | An operation on Values given as @v@: 'Operand' in the workload, and
+-- PlutusCore.Value's own type when it runs.
 data Op v
   = OpInsertCoin !v !ByteString !ByteString !Integer
   | OpUnionValue !v !v
@@ -88,14 +96,6 @@ opName = \case
 sizedEntries :: Int -> Entries
 sizedEntries n = nested [(mkKey4 0x70 (i `div` 250), mkKey4 0x74 (i `mod` 250), 1) | i <- [0 .. n - 1]]
 
-gridEntries :: Int -> Int -> Int -> Entries
-gridEntries nPols toksPerPol negMod =
-  nested
-    [ (mkKey4 0x67 (i `div` toksPerPol), mkKey4 0x6b (i `mod` toksPerPol), amount)
-    | i <- [0 .. nPols * toksPerPol - 1]
-    , let amount = if negMod > 0 && i `mod` negMod == 0 then -(toInteger i + 1) else toInteger i + 1
-    ]
-
 nested :: [(ByteString, ByteString, Integer)] -> Entries
 nested triples = Map.fromListWith (flip Map.union) [(c, Map.singleton t q) | (c, t, q) <- triples]
 
@@ -110,10 +110,10 @@ mkKey4 tag i =
 
 -- | Internal parsed operation before IO materialization of scattered compact lists.
 data ParsedOp
-  = PlainOp !(Op Entries)
+  = PlainOp !(Op Operand)
   | ScatteredArrayOp !(Vector ByteString) ![Integer]
 
-loadWorkload :: FilePath -> IO [Op Entries]
+loadWorkload :: FilePath -> IO [Op Operand]
 loadWorkload path = do
   raw <- BS.readFile path
   case parseLines (BC.lines raw) IntMap.empty IntMap.empty IntMap.empty [] of
@@ -123,7 +123,7 @@ loadWorkload path = do
       mapM_ (evaluate . forceOp) ops
       pure ops
 
-materializeOp :: ParsedOp -> IO (Op Entries)
+materializeOp :: ParsedOp -> IO (Op Operand)
 materializeOp (PlainOp op) = pure op
 materializeOp (ScatteredArrayOp arr idxs) = do
   let seed0 = fromIntegral (length idxs * 131 + Vector.length arr * 17) :: Word64
@@ -156,8 +156,8 @@ deterministicGapWidths = go
           !w = 2 + fromIntegral ((s' `shiftR` 33) `mod` 29)
        in w : go s'
 
-forceOp :: Op Entries -> ()
-forceOp op = foldr (seq . rnf) () op `seq` case op of
+forceOp :: Op Operand -> ()
+forceOp op = foldr (seq . forceOperand) () op `seq` case op of
   OpInsertCoin _ c t q -> rnf (c, t, q)
   OpUnionValue _ _ -> ()
   OpUnValueData d -> rnf d
@@ -172,6 +172,11 @@ forceOp op = foldr (seq . rnf) () op `seq` case op of
   OpMultiIndexArray arr is -> Vector.length arr `seq` rnf is
   OpAccessors _ -> ()
   OpChainNegFilter _ c t q p -> rnf (c, t, q, p)
+
+forceOperand :: Operand -> ()
+forceOperand = \case
+  ResultOf i -> rnf i
+  Given es -> rnf es
 
 parseLines
   :: [ByteString]
@@ -189,12 +194,6 @@ parseLines (ln : rest) vals datas arrs acc =
       vid <- parseInt sid
       v <- parseEntries spec
       parseLines rest (IntMap.insert vid (force v) vals) datas arrs acc
-    ("DEFVAL_GEN" : sid : snp : snt : sne : []) -> do
-      vid <- parseInt sid
-      np <- parseInt snp
-      nt <- parseInt snt
-      ne <- parseInt sne
-      parseLines rest (IntMap.insert vid (force (gridEntries np nt ne)) vals) datas arrs acc
     ("DEFDATA" : sid : toks) -> do
       did <- parseInt sid
       (d, leftover) <- parseData toks
@@ -251,14 +250,16 @@ parseOp vals datas arrs kind args = case (kind, args) of
   ("accessors", [sv]) ->
     PlainOp <$> (OpAccessors <$> getVal sv)
   ("valueDataBoundary", [sn]) ->
-    PlainOp <$> (OpValueData . sizedEntries <$> parseInt sn)
+    PlainOp <$> (OpValueData . Given . sizedEntries <$> parseInt sn)
   ("chainNegFilter", [sv, sc, st, sq, sp]) ->
     PlainOp <$> (OpChainNegFilter <$> getVal sv <*> decodeHex sc <*> decodeHex st <*> parseInteger sq <*> decodeHex sp)
   _ -> Left ("invalid OP " <> show kind <> " args=" <> show args)
   where
-    getVal s = do
-      i <- parseInt s
-      maybe (Left ("unknown DEFVAL id " <> show s)) Right (IntMap.lookup i vals)
+    getVal s
+      | Just ('@', i) <- BC.uncons s = ResultOf <$> parseInt i
+      | otherwise = do
+          i <- parseInt s
+          maybe (Left ("unknown DEFVAL id " <> show s)) (Right . Given) (IntMap.lookup i vals)
     getData s = do
       i <- parseInt s
       maybe (Left ("unknown DEFDATA id " <> show s)) Right (IntMap.lookup i datas)

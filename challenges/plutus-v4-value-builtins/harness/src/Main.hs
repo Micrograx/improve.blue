@@ -1,7 +1,7 @@
 {-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE LambdaCase #-}
--- A Value has to be made anew for each op in every repetition. GHC must not move
--- that out of the loop, or make one for two ops. The judge's tests look at it.
+-- Every repetition has to run every op again. GHC must not move one out of the
+-- loop, or make one of two. The judge's tests look at it.
 {-# OPTIONS_GHC -fno-cse -fno-full-laziness #-}
 
 -- | Judge harness for plutus-v4-value-builtins.
@@ -9,30 +9,36 @@
 -- and against candidate/ (.bin/candidate).
 --
 -- Subcommands, for a WORKLOAD that 'loadWorkload' reads into plain data:
---   harness digest WORKLOAD                one line per op: "ok <hex>" | "err" | "inv-fail <msg>" | "exc"
---   harness nf     WORKLOAD                one line per op: "nf <thunks> <funs>" | "nf budget" | "err" | "exc"
---   harness bench  WORKLOAD REPS [FILTER]  REPS times: make each op's Values and run it (0 = load only)
---   harness build  WORKLOAD REPS [FILTER]  the same without running the ops: what bench spends on their Values
---   harness time   WORKLOAD REPS           as bench; prints the seconds of the ops, and those of making the Values
+--   harness digest WORKLOAD                 one line per op: "ok <hex>" | "err" | "inv-fail <msg>" | "exc"
+--   harness nf     WORKLOAD                 one line per op: "nf <thunks> <funs>" | "nf budget" | "err" | "exc"
+--   harness bench  WORKLOAD REPS [BUILTIN]  runs the ops REPS times and prints nothing (0 = load only),
+--                                           with other amounts each time ('programs');
+--                                           with BUILTIN, each op of that name twice, to see what they cost
+--   harness time   WORKLOAD REPS            as bench; prints the seconds that the ops took
 --
--- digest and nf go through the ops twice: first with the Values that the ops take
--- made in one step, as bench makes them ('inBulk'), then by insertCoin, one entry
--- after another ('byCoins'). They look at those Values too.
+-- The ops are a program: one takes the results of earlier ones ('ResultOf'), and the
+-- first Values come from unValueData. So all that a candidate's code does in bench
+-- and time is an op of the workload, or evaluates the result of one.
+--
+-- digest and nf go through the ops three times: as bench does, and then with every
+-- Value that an op takes made from its entries, in one step ('inBulk') and by
+-- insertCoin, one entry after another ('byCoins'). They look at those Values too.
 module Main (main) where
 
 import qualified Codec.Serialise as CBOR
 import Control.DeepSeq (rnf)
 import Control.Exception (SomeException, evaluate, try)
-import Control.Monad (foldM, forM_, replicateM_)
+import Control.Monad (forM_, when)
 import Data.Bits (xor)
 import Data.ByteString (ByteString)
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Lazy as BSL
 import Data.Hashable (hash)
-import Data.Foldable (foldlM, toList)
+import Data.Foldable (foldlM, for_, toList)
 import Data.List (foldl')
-import Data.Map.Internal (Map (..))
+import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
+import qualified Data.Vector.Mutable as MVector
 import Data.Word (Word64)
 import GHC.Clock (getMonotonicTime)
 import Numeric (showHex)
@@ -45,28 +51,21 @@ import HeapWalk (unevaluated)
 import qualified PlutusCore.Arrays as Arrays
 import PlutusCore.Builtin (BuiltinResult (..))
 import PlutusCore.Data (Data)
+import qualified PlutusCore.Data as Data
 import qualified PlutusCore.Flat as Flat
 import qualified PlutusCore.Value as Value
-import Workload (Entries, Op (..), loadWorkload, opName)
+import Workload (Entries, Op (..), Operand (..), loadWorkload, opName)
 
 -- | A Value from its entries, by PlutusCore.Value's own constructor for a map.
--- All that a candidate makes of a key, an amount or a Value is made here, so
--- it is counted, and serves the one op that the Value is made for.
 inBulk :: Entries -> Value.Value
-inBulk = Value.pack . outer
+inBulk = Value.pack . keyed . Map.map (keyed . Map.map amount)
   where
-    -- The same tree with other keys and leaves, which is the cheapest way.
-    outer Tip = Tip
-    outer (Bin n c ts l r) = Bin n (key c) (inner ts) (outer l) (outer r)
-    inner Tip = Tip
-    inner (Bin n t q l r) = Bin n (key t) (amount q) (inner l) (inner r)
-    key b = case Value.k b of
+    keyed = Map.mapKeysMonotonic $ \b -> case Value.k b of
       Just !name -> name
       Nothing -> error "key over 32 bytes"
     amount i = case Value.quantity i of
       Just !q -> q
       Nothing -> error "amount outside 128 bits"
-{-# NOINLINE inBulk #-}
 
 -- | The same Value by insertCoin.
 byCoins :: Entries -> Value.Value
@@ -77,10 +76,14 @@ byCoins es = case foldlM insert Value.empty [(c, t, q) | (c, ts) <- Map.toAscLis
   where
     insert v (c, t, q) = Value.insertCoin c t q v
 
--- | The op with its Values made, each for itself.
-withValues :: (Entries -> Value.Value) -> Op Entries -> IO (Op Value.Value)
-withValues make = traverse (evaluate . make)
-{-# INLINE withValues #-}
+-- | The results of the ops so far, by their place. One that is no Value, or that
+-- failed, leaves its place empty, and reading that is an exception.
+type Results = MVector.IOVector Value.Value
+
+keep :: Results -> Int -> OpOut -> IO ()
+keep results i = \case
+  OutValue v -> MVector.write results i v
+  _ -> pure ()
 
 -- | Unified typed result so 'bench', 'digest', and 'nf' execute identical code paths.
 data OpOut
@@ -92,24 +95,27 @@ data OpOut
   | OutArray ![ByteString]
   | OutAccessors !Int !Int !Int !Int !Int
 
--- | Force result for `bench`: evaluate `OutValue` to WHNF and demand all 5 O(1)
--- exported accessors/caches so no deferred-cache or deferred-merge representation
--- can defer work past timed mutations, without calling candidate-owned `NFData`.
+-- | Evaluates a result in full, for bench and time: nothing that an op leaves
+-- undone gets into a later op, or past the end of a repetition. The walk through
+-- a Value is the harness's own, over what PlutusCore.Value exports, and does not
+-- call the candidate's `NFData`. What it cannot see is what 'runNf' looks for.
 forceBenchOut :: OpOut -> ()
 forceBenchOut = \case
   OutValue v ->
     Value.totalSize v
       `seq` Value.maxInnerSize v
       `seq` Value.negativeAmounts v
-      `seq` Map.size (Value.negativesByPolicy v)
-      `seq` Map.size (Value.unpack v)
-      `seq` ()
+      `seq` each (`seq` ()) (Value.negativesByPolicy v)
+      `seq` each (each (`seq` ())) (Value.unpack v)
   OutPolicies ps -> rnf ps
   OutInteger i -> rnf i
   OutBool b -> rnf b
   OutData d -> rnf d
   OutArray xs -> rnf xs
   OutAccessors a b c d e -> a `seq` b `seq` c `seq` d `seq` e `seq` ()
+  where
+    each :: (a -> ()) -> Map k a -> ()
+    each f = Map.foldl' (\() x -> f x) ()
 
 -- | Force result for `nf` (HeapWalk) and `digest`: evaluate `OutValue` only to
 -- pure WHNF (never calling candidate `NFData` or forcing lazy fields via `unpack`)
@@ -216,14 +222,34 @@ digestOut = \case
   OutArray xs -> "ok " <> digestBytes (CBOR.serialise xs)
   OutAccessors a b c d e -> "ok " <> digestBytes (CBOR.serialise (a, b, c, d, e))
 
-runDigest :: (Entries -> Value.Value) -> [Op Entries] -> IO ()
-runDigest make ops = forM_ ops $ \op -> do
-  r <- try $ do
-    ready <- withValues make op
-    case concat (zipWith inputFault (toList op) (toList ready)) of
-      [] -> maybe "err" digestOut <$> evaluate (forceResult (evalOp ready))
-      why : _ -> pure ("inv-fail input " <> why)
-  putStrLn (either (\e -> const "exc" (e :: SomeException)) id r)
+-- | An op's Value, and its entries if it was made from them.
+type Input = (Maybe Entries, Value.Value)
+
+-- | Goes through the ops as bench does, and then once for each way to make a Value
+-- from its entries. @run@ gives the line for an op, and its result.
+runOps :: (Op Input -> IO (String, Maybe OpOut)) -> [Op Operand] -> IO ()
+runOps run ops = do
+  results <- MVector.new (length ops)
+  let made make es = (,) (Just es) <$> evaluate (make es)
+      chained = \case
+        ResultOf i -> (,) Nothing <$> MVector.read results i
+        Given es -> made inBulk es
+      remade make = \case
+        ResultOf i -> MVector.read results i >>= made make . Map.fromList . map (fmap Map.fromList) . entries
+        Given es -> made make es
+      pass source after = forM_ (zip [0 :: Int ..] ops) $ \(i, op) ->
+        try (traverse source op >>= run >>= \r -> r <$ evaluate (length (fst r))) >>= \case
+          Left e -> putStrLn (const "exc" (e :: SomeException))
+          Right (line, out) -> putStrLn line >> for_ out (after i)
+  pass chained (keep results)
+  forM_ [inBulk, byCoins] $ \make -> pass (remade make) (\_ _ -> pure ())
+
+digest :: Op Input -> IO (String, Maybe OpOut)
+digest op = case [why | (Just es, v) <- toList op, why <- inputFault es v] of
+  why : _ -> pure ("inv-fail input " <> why, Nothing)
+  [] -> do
+    out <- evaluate (forceResult (evalOp (snd <$> op)))
+    pure (maybe "err" digestOut out, out)
 
 entries :: Value.Value -> [(ByteString, [(ByteString, Integer)])]
 entries v = [(Value.unK c, [(Value.unK t, Value.unQuantity q) | (t, q) <- ts]) | (c, ts) <- Value.toList v]
@@ -232,20 +258,14 @@ entries v = [(Value.unK c, [(Value.unK t, Value.unQuantity q) | (t, q) <- ts]) |
 inputFault :: Entries -> Value.Value -> [String]
 inputFault es v = maybe id (:) (checkValueInvariants v) ["other-entries" | Map.toAscList (Map.toAscList <$> es) /= entries v]
 
-runNf :: (Entries -> Value.Value) -> [Op Entries] -> IO ()
-runNf make ops = forM_ ops $ \op -> do
-  r <- try $ do
-    ready <- withValues make op
-    -- Before the op, which may evaluate what is left in them.
-    inputs <- mapM unevaluated (toList ready)
-    out <- evaluate (forceResult (evalOp ready))
-    mapM (fmap (: inputs) . unevaluated) out
-  putStrLn $ case r of
-    Left e -> const "exc" (e :: SomeException)
-    Right Nothing -> "err"
-    Right (Just walks) -> case sequence walks of
-      Nothing -> "nf budget"
-      Just counts -> "nf " <> show (sum (map fst counts)) <> " " <> show (sum (map snd counts))
+nf :: Op Input -> IO (String, Maybe OpOut)
+nf op = do
+  -- Before the op, which may evaluate what is left in them.
+  inputs <- mapM unevaluated [v | (Just _, v) <- toList op]
+  out <- evaluate (forceResult (evalOp (snd <$> op)))
+  walk <- mapM unevaluated out
+  let line counts = "nf " <> show (sum (map fst counts)) <> " " <> show (sum (map snd counts))
+  pure (maybe "err" (maybe "nf budget" line . sequence . (: inputs)) walk, out)
 
 forceResult :: BuiltinResult OpOut -> Maybe OpOut
 forceResult = \case
@@ -253,54 +273,77 @@ forceResult = \case
   BuiltinSuccess out -> forceNfOut out `seq` Just out
   BuiltinSuccessWithLogs _ out -> forceNfOut out `seq` Just out
 
--- | Runs the op, whose Values are made, and evaluates its answer.
-runOp :: Op Value.Value -> IO ()
+-- | Runs an op, and evaluates its result in full.
+runOp :: Op Value.Value -> IO (Maybe OpOut)
 runOp op = case evalOp op of
-  BuiltinFailure _ _ -> pure ()
-  BuiltinSuccess out -> evaluate (forceBenchOut out)
-  BuiltinSuccessWithLogs _ out -> evaluate (forceBenchOut out)
+  BuiltinFailure _ _ -> pure Nothing
+  BuiltinSuccess out -> Just out <$ evaluate (forceBenchOut out)
+  BuiltinSuccessWithLogs _ out -> Just out <$ evaluate (forceBenchOut out)
 {-# NOINLINE runOp #-}
 
-runBench :: (Op Value.Value -> IO ()) -> [Op Entries] -> Int -> IO ()
-runBench run ops reps = do
-  _ <- evaluate (length ops)
-  performMajorGC
-  replicateM_ reps $ forM_ ops $ \op -> withValues inBulk op >>= run
+-- | An op of the program, with its place, and whether it is to run twice.
+data Step = Step !Int !Bool !(Op Operand)
 
--- | Seconds of the ops, and of making their Values.
-data Seconds = Seconds !Double !Double
-
-runTime :: [Op Entries] -> Int -> IO ()
-runTime ops reps = do
-  _ <- evaluate (length ops)
-  performMajorGC
-  Seconds run make <- foldM (\acc _ -> foldM once acc ops) (Seconds 0 0) [1 .. reps]
-  putStrLn (show run <> " " <> show make)
+-- | The program for each of 'variants' repetitions. The amounts that unValueData
+-- reads differ, so no repetition asks what another one did, and an answer that a
+-- candidate has kept (a lazy top-level constant can) serves none of them.
+-- They are all made before the clock, whatever the number of repetitions.
+programs :: (String -> Bool) -> [Op Operand] -> [[Step]]
+programs twice ops =
+  [ [Step i again (vary op) | (i, again, op) <- named]
+  | r <- [0 .. variants - 1]
+  , let vary = \case
+          OpUnValueData d -> OpUnValueData (further r d)
+          op -> op
+  ]
   where
-    once (Seconds run make) op = do
-      t0 <- getMonotonicTime
-      ready <- withValues inBulk op
-      t1 <- getMonotonicTime
-      runOp ready
-      t2 <- getMonotonicTime
-      pure (Seconds (run + (t2 - t1)) (make + (t1 - t0)))
+    named = zip3 [0 ..] (map (twice . opName) ops) ops
+
+variants :: Integer
+variants = 20
+
+-- | The Data of a Value with every amount @r@ further from zero.
+further :: Integer -> Data -> Data
+further r = \case
+  Data.Map kvs -> Data.Map (fmap (further r) <$> kvs)
+  Data.I q -> Data.I (q + signum q * r)
+  d -> d
+
+-- | All the ops, @reps@ times. No repetition sees a result of another one.
+runBench :: [[Step]] -> Int -> IO ()
+runBench each reps = forM_ (take reps (cycle each)) $ \program -> do
+  results <- MVector.new (length program)
+  forM_ program $ \(Step i twice op) -> do
+    ready <- traverse (operand results) op
+    when twice $ () <$ runOp ready
+    runOp ready >>= mapM_ (keep results i)
+  where
+    operand results = \case
+      ResultOf i -> MVector.read results i
+      Given _ -> fail "bench takes no Value that is not the result of an op"
 
 main :: IO ()
-main = do
-  args <- getArgs
-  case args of
-    ["digest", path] -> loadWorkload path >>= \ops -> mapM_ (`runDigest` ops) ways
-    ["nf", path] -> loadWorkload path >>= \ops -> mapM_ (`runNf` ops) ways
-    ["time", path, reps] -> loadWorkload path >>= \ops -> runTime ops (read reps)
-    ["bench", path, reps] -> bench runOp path reps "all"
-    ["bench", path, reps, filt] -> bench runOp path reps filt
-    ["build", path, reps] -> bench (const (pure ())) path reps "all"
-    ["build", path, reps, filt] -> bench (const (pure ())) path reps filt
+main =
+  getArgs >>= \case
+    ["digest", path] -> loadWorkload path >>= runOps digest
+    ["nf", path] -> loadWorkload path >>= runOps nf
+    ["bench", path, reps] -> do
+      each <- load path (const False)
+      runBench each (read reps)
+    ["bench", path, reps, builtin] -> do
+      each <- load path (== builtin)
+      runBench each (read reps)
+    ["time", path, reps] -> do
+      each <- load path (const False)
+      t0 <- getMonotonicTime
+      runBench each (read reps)
+      t1 <- getMonotonicTime
+      print (t1 - t0)
     _ -> do
-      hPutStrLn stderr "usage: plutus-v4-value-harness (digest | nf | time | bench | build) FILE [REPS [BUILTIN]]"
+      hPutStrLn stderr "usage: plutus-v4-value-harness (digest | nf | bench | time) FILE [REPS [BUILTIN]]"
       exitFailure
   where
-    ways = [inBulk, byCoins]
-    bench run path reps filt = do
-      ops <- loadWorkload path
-      runBench run (if filt == "all" then ops else filter ((== filt) . opName) ops) (read reps)
+    load path twice = do
+      each <- programs twice <$> loadWorkload path
+      sequence_ [evaluate (rnf [d | OpUnValueData d <- [op]]) | program <- each, Step _ _ op <- program]
+      each <$ performMajorGC

@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""Temporary: how steady judge.py's score is on a CI runner, now that every
-repetition makes its Values. judge/test.sh runs it there after the tests; it is
-removed once its log has been read. It only reports: whatever it finds, it exits 0.
+"""Temporary: how steady judge.py's score is on a CI runner, now that the scored
+operations form chains and everything in a repetition is counted. judge/test.sh
+runs it there after the tests; it is removed once its log has been read. It only
+reports: whatever it finds, it exits 0.
 
 The candidate is the unchanged baseline, so every score should be 1.
 
   1. ten full scores by judge.score, on the first ten seeds: the wall guard, and
-     the seconds that each took
+     the seconds that each took. One at a time, with nothing beside it.
   2. on all 41 seeds (12, 35, 106 and 0 to 39), RUNS at a time: the score, by
      judge.py's own _cost, and in the reference's counted part the bytes allocated
      and the collections, which must be none
+  3. the split by builtin on the first seed
 
 No run starts after LIMIT seconds: what is not complete by then is left out, and
 the log says how much is in.
@@ -62,30 +64,28 @@ def build() -> None:
     proc.check_returncode()
 
 
-def scores() -> dict[int, tuple[int, int, int]]:
-    """For each seed: the reference's instructions, the candidate's, and the
-    reference's whole `build` run."""
+def scores() -> dict[int, tuple[int, int]]:
+    """For each seed: the reference's instructions, and the candidate's."""
     got = {}
     for s in SEEDS[:SCORES]:
         start = time.monotonic()
         if start - START > LIMIT - 90:  # the rest is for part 2
             break
         m = judge.score(s)["metrics"]
-        got[s] = m["reference_instructions"], m["instructions"], m["reference_build_instructions"]
+        got[s] = m["reference_instructions"], m["instructions"]
         shown = " ".join(f"{k} {m[k]}" for k in m if k == "speedup" or k == "guard" or k.startswith("wall_"))
         say(f"1. seed {s}: {time.monotonic() - start:.1f} s, {shown}")
     say(f"1. {len(got)} of {SCORES} scores in the time")
     return got
 
 
-def counted(path: pathlib.Path) -> tuple[int, int, int]:
-    ir = judge._cost(lambda exe, mode, reps, is_ref: judge._callgrind_ir(exe, path, mode, reps, is_ref=is_ref))
-    return ir.reference, ir.candidate, ir.reference_build
+def instructions(path: pathlib.Path) -> Callable[..., int]:
+    return lambda exe, reps, is_ref: judge._callgrind_ir(exe, path, reps, is_ref=is_ref)
 
 
 def grown(path: pathlib.Path, name: str) -> int:
     """What the repetitions add to one of GHC's figures."""
-    load, work = (judge._rts_figure(judge.REF_BIN, path, "bench", r, name, is_ref=True) for r in (0, judge.CALLGRIND_REPS))
+    load, work = (judge._rts_figure(judge.REF_BIN, path, r, name, is_ref=True) for r in (0, judge.CALLGRIND_REPS))
     return work - load
 
 
@@ -93,7 +93,7 @@ def spread(name: str, xs: list[float], form: str = ",") -> None:
     say(f"2. {name}: lowest {min(xs):{form}}, median {statistics.median(xs):{form}}, highest {max(xs):{form}}")
 
 
-def seeds(root: pathlib.Path, got: dict[int, tuple[int, int, int]]) -> None:
+def seeds(root: pathlib.Path, got: dict[int, tuple[int, int]]) -> None:
     paths = {s: root / f"{s:03}.wl" for s in SEEDS}
     for s, path in paths.items():
         judge.write_workload_file(judge.generate_workload(s, include_adversarial=False), path)
@@ -110,18 +110,26 @@ def seeds(root: pathlib.Path, got: dict[int, tuple[int, int, int]]) -> None:
     left = [s for s in SEEDS if s not in got]
     with cf.ThreadPoolExecutor(RUNS) as pool:
         sizes = list(pool.map(one, [lambda p=p: (grown(p, "bytes allocated"), grown(p, "num_GCs")) for p in paths.values()]))
-        counts = list(pool.map(one, [lambda s=s: counted(paths[s]) for s in left]))
+        counts = list(pool.map(one, [lambda s=s: judge._cost("instructions", instructions(paths[s])) for s in left]))
     sizes = [x for x in sizes if x]
     got = got | {s: c for s, c in zip(left, counts, strict=True) if c}
     say(f"2. {len(got)} of {len(SEEDS)} seeds counted, {len(sizes)} run without Callgrind")
-    spread("score", [ref / cand for ref, cand, _ in got.values()], ".6f")
-    spread("reference's count of the operations", [ref for ref, *_ in got.values()])
-    load = judge._callgrind_ir(judge.REF_BIN, paths[SEEDS[0]], "build", 0, is_ref=True)
-    spread(f"its count of making the Values, less {load:,} to start and load", [b - load for *_, b in got.values()])
+    spread("score", [ref / cand for ref, cand in got.values()], ".6f")
+    spread("reference's count", [ref for ref, _ in got.values()])
     spread("bytes allocated in the counted part", [b for b, _ in sizes])
     spread("collections there", [n for _, n in sizes])
     far = {s: c for s, c in got.items() if abs(c[0] / c[1] - 1) > FAR}
     say(f"2. {len(far)} seeds further than {FAR} from 1: {far}")
+
+    def alone(builtin: str) -> int:
+        once, more = (judge._callgrind_ir(judge.REF_BIN, paths[SEEDS[0]], n, builtin, is_ref=True) for n in (0, judge.CALLGRIND_REPS))
+        return more - once
+
+    whole = got[SEEDS[0]][0]
+    with cf.ThreadPoolExecutor(RUNS) as pool:
+        parts = dict(zip(judge.BUILTINS_ALL, pool.map(one, [lambda b=b: alone(b) for b in judge.BUILTINS_ALL]), strict=True))
+    shown = " ".join(f"{b} {(n - whole) / whole:.1%}" for b, n in parts.items() if n)
+    say(f"3. seed {SEEDS[0]}: {shown}")
 
 
 def main() -> None:

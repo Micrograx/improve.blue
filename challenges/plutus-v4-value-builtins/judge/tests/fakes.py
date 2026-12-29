@@ -2,8 +2,7 @@
 
 `install` writes a reference, a candidate and a `valgrind` that runs its program
 with UNDER_CALLGRIND=1 and reports a made-up count: 1000 to load the workload,
-500 to make the Values, and 2000 (reference) or 1000 (candidate) for the
-operations. A binary's behaviour is named when it is installed; every other thing
+and 100 (reference) or 50 (candidate) for each repetition. A binary's behaviour is named when it is installed; every other thing
 it does is what a good one does.
 """
 from __future__ import annotations
@@ -21,8 +20,8 @@ CHALLENGE = pathlib.Path(__file__).resolve().parents[2]
 
 HARNESS = r"""#!/bin/sh
 behaviour='@BEHAVIOUR@'
-# lines FIRST SECOND: one of them for each op, in each of the two passes
-lines() { for l in "$1" "$2"; do grep '^OP ' "$workload" | sed "s/.*/$l/"; done; }
+# lines SCORED PACK COINS: one of them for each op, in each of the three passes
+lines() { for l in "$1" "$2" "$3"; do grep '^OP ' "$workload" | sed "s/.*/$l/"; done; }
 workload=$2
 if [ -n "${UNDER_CALLGRIND:-}" ]; then
     case $behaviour in
@@ -31,11 +30,10 @@ if [ -n "${UNDER_CALLGRIND:-}" ]; then
     esac
     exit 0
 fi
-# MODE WORKLOAD REPS +RTS ... -tFILE --machine-readable -RTS: 1500 bytes to load
-# the workload and make the Values, and 3000 (reference) or 7000 (candidate) for
-# the operations.
+# bench WORKLOAD REPS +RTS ... -tFILE --machine-readable -RTS: 1500 bytes to load
+# the workload, and 150 (reference) or 350 (candidate) for each repetition.
 for a in "$@"; do case $a in -t*)
-    case $1:$0 in build:*) n=1500 ;; */reference) n=4500 ;; *) n=8500 ;; esac
+    case $0 in */reference) n=$((1500 + 150 * $3)) ;; *) n=$((1500 + 350 * $3)) ;; esac
     case $behaviour in
     allocates-nothing) n=1500 ;;
     allocates-without-a-figure) exit 0 ;;
@@ -49,24 +47,27 @@ time:time-fails | digest:digest-fails) echo "no luck" >&2; exit 1 ;;
 time:time-hangs | digest:digest-hangs) exec sleep 60 ;;
 time:writes-without-end) exec cat /dev/zero >&2 ;;
 time:time-prints-*) printf -- "${behaviour#time-prints-}\\n" ;;
-digest:wrong-digest) lines "ok 00" "ok 00" ;;
-digest:wrong-digest-by-insertCoin) lines "ok aa" "ok 00" ;;
-digest:*) lines "ok aa" "ok aa" ;;
-nf:lazy) lines "nf 3 0" "nf 3 0" ;;
-nf:lazy-by-insertCoin) lines "nf 0 0" "nf 3 0" ;;
-nf:*) lines "nf 0 0" "nf 0 0" ;;
-time:*) echo 0.25 0.75 ;;
+digest:wrong-digest) lines "ok 00" "ok 00" "ok 00" ;;
+digest:wrong-digest-by-pack) lines "ok aa" "ok 00" "ok aa" ;;
+digest:wrong-digest-by-insertCoin) lines "ok aa" "ok aa" "ok 00" ;;
+digest:*) lines "ok aa" "ok aa" "ok aa" ;;
+nf:lazy) lines "nf 3 0" "nf 3 0" "nf 3 0" ;;
+nf:lazy-by-pack) lines "nf 0 0" "nf 3 0" "nf 0 0" ;;
+nf:lazy-by-insertCoin) lines "nf 0 0" "nf 0 0" "nf 3 0" ;;
+nf:*) lines "nf 0 0" "nf 0 0" "nf 0 0" ;;
+time:*) echo 0.25 ;;
 esac
 """
 
 VALGRIND = r"""#!/bin/sh
-# valgrind --tool=callgrind --callgrind-out-file=FILE EXE MODE WORKLOAD REPS
+# valgrind --tool=callgrind --callgrind-out-file=FILE EXE bench WORKLOAD REPS [BUILTIN] +RTS ...
+# A BUILTIN's operations, which run twice then, are a tenth of the count.
 is() { grep -q "^behaviour='$1'" "$exe"; }
-exe=$3 build=500 ops=1000
-case $exe in */reference) ops=2000 ;; esac
-if is builds-dear; then build=800; elif is builds-cheap; then build=300; fi
-if [ "$4" = build ] || is no-work; then ops=0; fi
-if ! is callgrind-no-total; then echo "summary: $((1000 + build + ops))"; fi >"${2#*=}"
+exe=$3 ops=50
+case $exe in */reference) ops=100 ;; esac
+case $7 in +RTS) ;; *) ops=$((ops + ops / 10)) ;; esac
+if is no-work; then ops=0; fi
+if ! is callgrind-no-total; then echo "summary: $((1000 + ops * $6))"; fi >"${2#*=}"
 shift 2
 UNDER_CALLGRIND=1 exec "$@"
 """
