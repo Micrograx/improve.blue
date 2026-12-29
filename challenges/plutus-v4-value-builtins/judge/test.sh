@@ -4,4 +4,8 @@
 # real ones are skipped where setup.sh has not left .bin/reference.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-exec python3 -B -m unittest discover -s judge/tests
+python3 -B -m unittest discover -s judge/tests
+# Temporary: timings on a runner, in the log only.
+if [ -n "${GITHUB_ACTIONS:-}" ] && [ -x .bin/reference ]; then
+    python3 -B judge/spike/runner.py
+fi
