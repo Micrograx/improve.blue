@@ -34,15 +34,30 @@ for f in Value.hs Arrays.hs; do
 done
 
 # in_env <command>...: runs it in plutus/, in the environment that setup.sh built in.
+# Its bash outlives the command (exit $?), so that a "Killed" goes to the command's stderr.
 # shellcheck disable=SC2016 # for the inner shell
-in_env() { env -i HOME="$HOME" bash -c '. "$0" && cd "$1" && shift && "$@"' "$D/env" "$D/plutus" "$@"; }
+in_env() { env -i HOME="$HOME" bash -c '. "$0" && cd "$1" && shift && { "$@"; exit $?; }' "$D/env" "$D/plutus" "$@"; }
+
+# What GHC may take for a candidate; a change to Value.hs takes it one or two
+# minutes. Longer is a refusal here, with its reason, before the scoring job's
+# own limit ends the job without one. The variable is for the tests: a patch
+# holds two Haskell files and sets no environment.
+minutes=${CB_COMPILE_MINUTES:-15}
 
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT
-in_env cabal build -v1 --offline --project-file=cabal.project.cand --builddir=dist-cand \
+# timeout kills its process group: cabal, GHC and what they started, which would
+# otherwise keep the pipe and the lock.
+in_env timeout -s KILL "${minutes}m" \
+    cabal build -v1 --offline --project-file=cabal.project.cand --builddir=dist-cand \
     exe:plutus-v4-value-harness 2>&1 | tee "$log" || {
-    # cb's reason for a failed build is stderr's last lines: GHC's first error.
-    grep -m 1 -A 2 ': error' "$log" >&2 || tail -n 3 "$log" >&2
+    status=${PIPESTATUS[0]}
+    if [ "$status" = 137 ]; then # 128 + KILL; a GHC that is killed makes cabal exit 1
+        echo "build.sh: the candidate did not compile within $minutes minutes" >&2
+    else
+        # cb's reason for a failed build is stderr's last lines: GHC's first error.
+        grep -m 1 -A 2 ': error' "$log" >&2 || tail -n 3 "$log" >&2
+    fi
     exit 1
 }
 # Onto the file that is there, which the sandbox has mounted.

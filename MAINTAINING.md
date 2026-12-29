@@ -131,7 +131,8 @@ dispatch Preflight after the merge. A challenge's `ci.toml` says when its
 `cb preflight` runs elsewhere, and why: `preflight = "rehearsal"`
 (aiken-lms: the rehearsal's R01 runs it in the same CI run) or `"manual"`
 (plutus-ml-dsa-44 and plutus-falcon-512: only the Preflight workflow does;
-plutus-v4-value-builtins: nothing does until `cb` 0.6.5 is pinned);
+plutus-v4-value-builtins: nothing does until `cb` 0.6.5 is pinned and it has
+a `THREAT_MODEL.md`);
 without the file, the script runs it. For the `"manual"` ones, dispatch
 Preflight (`gh workflow run preflight.yml -f slug=<slug>`) after any change
 to the judge, before relying on it: no pull request runs their
@@ -460,17 +461,20 @@ is shared, or still written for one challenge:
   preflight) about 20 of 120; one differential about 16 (the judge's 4
   minutes on those cases, doubled twice), so Accept's differential about
   46 of 105 and Preflight about 125 of 300.
-  plutus-v4-value-builtins fits them too. On a runner (CI, 2026-12-28) its
-  toolchain built from source in 13.7 min, and all that a change to
-  `Value.hs` can recompile in about 1.7; the rest is measured on a loaded
-  Apple M2 (aarch64): verify 1 to 5 s, bench 40 to 80 s, `cb preflight` 19.5
-  min. So Submission's score job is estimated at about 5 min with a pinned
-  toolchain and 18 without, of 45; Accept's, which builds and scores the
-  record too, at 8 and 21, of 75; and its leg of the challenges job at about
-  35 of 120, with a cold build and `cb preflight`. A submission that GHC
-  compiles for longer than the job has is stopped by the job's limit alone
-  (`cb` allows a build an hour), and then gets no comment: GitHub calls such
-  a run cancelled, and `comment.yml` skips those.
+  plutus-v4-value-builtins fits them too, from one runner (Intel Xeon
+  6975P-C, 4 cores, 2026-12-29): its toolchain built from source in 12.3
+  min; a candidate that recompiles 159 modules, 69 s; verify 1.3 s; bench 16
+  s. So Submission's score job takes an estimated 3 min with a pinned
+  toolchain (its download and unpacking, about a minute, are a guess) and 15
+  without, of 45; Accept's, which builds and scores the record too, 5 and 16,
+  of 75; and its leg of the challenges job about 20 of 120, with a cold build
+  and `cb preflight` (about 6, from the same times). `build.sh` gives GHC 15
+  minutes for a submission, and refuses one that needs more. With that and
+  the judge's own limits, a submission at every limit takes about 38 min with
+  a pinned toolchain, and about 50 without: over Submission's 45. The job's
+  limit then ends it, and the submitter gets no comment, since GitHub calls
+  such a run cancelled and `comment.yml` skips those. So pin the toolchain
+  before opening the challenge.
   `cb score` prints nothing until it is done, so `scripts/ci/score.sh`
   logs a phase timeline on stderr: `score.sh: +<secs>s <processes>` each
   time the set of judge processes running changes (sampled every 5 s), and
