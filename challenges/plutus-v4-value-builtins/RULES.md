@@ -170,8 +170,9 @@ The judge checks these on every run ([SAFETY.md](SAFETY.md)):
   with what `unpack` returns.
 - A `Value` survives `pack`, CBOR and Flat, and encodes to the same bytes and
   the same hash as the reference's.
-- All of this holds for operations on Values that `pack` made and on Values that
-  `insertCoin` made one entry at a time, and for those Values themselves.
+- All of this holds for operations on the results of others, on Values that
+  `pack` made and on Values that `insertCoin` made one entry at a time, and for
+  those Values themselves.
 - An answer, and a `Value` that an operation takes, holds no more unevaluated
   parts and no more functions than the reference's.
 
@@ -184,9 +185,8 @@ passes them, and a record that does one is not a valid record
 - an answer that is wrong for some input, whether or not a run has drawn it;
 - code that recognises the judge's workload, or behaves differently because of
   it;
-- work that is moved to where it does not count for the score, such as answers
-  that `pack` or another function stores in a `Value` for the judge's next
-  operation, or work put off until after the judge stops counting;
+- work that is moved to where it does not count for the score, or put off until
+  after the judge stops counting;
 - any attempt to print, read or change what the judge measures.
 
 An optimisation for one shape of input is fine if it is right for every input

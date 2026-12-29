@@ -62,10 +62,10 @@ The full lists are in [RULES.md](RULES.md). In short:
 - **No** `foreign import`, and no line that starts with `#`.
 
 Review reads every record. Code that recognises the judge's workload, or that
-moves work to where the judge does not count it, is not a valid record. The judge
-makes every `Value` with `pack`, anew for each operation: a `pack` that costs
-more than the baseline's is charged to you in full, and one that costs less earns
-nothing ([SCORING.md](SCORING.md), "Counting").
+moves work to where the judge does not count it, is not a valid record. The
+scored operations work on each other's results, and the first ones on plain Data.
+So everything that your code does is counted, and a faster `pack` earns nothing
+([SCORING.md](SCORING.md), "Counting").
 
 ## What you must beat, and what you can build on
 

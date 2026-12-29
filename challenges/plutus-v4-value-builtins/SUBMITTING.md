@@ -124,7 +124,7 @@ It writes `score.json`: read `status` and `reason` there, since it exits 0
 even when the submission fails. It prints nothing until it is done. With the
 toolchain in place, a change to `Value.hs` takes one to three minutes to
 compile, since much of plutus-core depends on it. Verify then takes a few
-seconds, and the score half a minute or more.
+seconds, and the score about half a minute.
 
 What you may see in `score.json`:
 
@@ -143,11 +143,11 @@ CB_PER_BUILTIN=1 cb score plutus-v4-value-builtins
 ```
 
 The numbers are in `metrics.per_builtin` in `score.json`: `candidate_ir` is your
-count and `reference_ir` the reference's, both without making the inputs. For
-unchanged code the two were equal on one machine (Linux aarch64). But GHC may
-compile one function differently because you changed another, so a builtin that
-you did not touch can move a little. That shows most in the builtins with small
-counts, such as `assetCount`.
+count and `reference_ir` the reference's. Each is what the whole costs more when
+the operations of that builtin run twice. For unchanged code the two were equal
+on one machine (Linux aarch64). But GHC may compile one function differently
+because you changed another, so a builtin that you did not touch can move a
+little. That shows most in the builtins with small counts, such as `assetCount`.
 
 `cb score` on your own machine compiles and runs the code as you, outside the
 sandboxes that CI has. With `--against-record` that includes the record's code,
@@ -214,7 +214,7 @@ stops if you already have a `work/plutus-v4-value-builtins/`, as you do after
 - **At the build:** code that GHC 9.6.7 does not compile, and code that takes
   it more than 15 minutes. `reason` is GHC's first error, or
   `the candidate did not compile within 15 minutes`.
-- **At verify:** an answer that differs from the reference's on any of the 229
+- **At verify:** an answer that differs from the reference's on any of the 232
   operations; an operation that fails where the reference's succeeds, or the
   other way round; a `Value` whose bookkeeping does not match its contents,
   whether it is an answer or made by `pack` or `insertCoin` for an operation; more

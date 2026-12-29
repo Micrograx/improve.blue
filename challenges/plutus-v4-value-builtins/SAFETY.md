@@ -9,15 +9,16 @@ second promise rests on the source policy and the sandboxes, below.
 
 ## Can a wrong builtin win?
 
-Every run draws a fresh seed, after your code is compiled, and makes 229
+Every run draws a fresh seed, after your code is compiled, and makes 232
 operations from it. The upstream code and yours each run all of them, and must
-agree on every one. They do it twice: first with the Values that the operations
-take made in one step by `pack`, as in the score, and then with the same Values
-made by `insertCoin`, one entry at a time.
+agree on every one, those in the middle of a chain too. They do it three times:
+as in the score, where operations take the results of others; then with the same
+Values made in one step by `pack`; and then with the same Values made by
+`insertCoin`, one entry at a time.
 
 | Group | Operations | Catches |
 |---|---|---|
-| The scored operations | 182 | a wrong answer in ordinary use: every builtin, on small, medium and large inputs |
+| The scored operations | 185 | a wrong answer in ordinary use: every builtin, on small, medium and large inputs |
 | Malformed Data | 11 | `unValueData` that takes what it must refuse: keys out of order or repeated, an empty policy, a zero or oversized amount, a key over 32 bytes, the wrong kind of Data |
 | Amounts and keys at their limits | 13 | a missing check for amounts outside signed 128 bits, keys over 32 bytes, or negative amounts in `valueContains` |
 | Policy filters | 8 | an empty filter mistaken for one that names lovelace, and lists of 256 (allowed) and 257 (refused) policies |
@@ -28,14 +29,14 @@ made by `insertCoin`, one entry at a time.
 For an operation that returns a `Value`, the judge compares its contents, its
 bookkeeping, its hash and its CBOR and Flat encodings. It also works out the
 bookkeeping again from the contents, and checks that the `Value` survives
-`pack`, CBOR and Flat. The Values that an operation takes get the same check, and
-must hold exactly the entries they were made from.
+`pack`, CBOR and Flat. A `Value` that is made for an operation gets the same
+check, and must hold exactly the entries it was made from.
 
 An operation can also be cheap because it did not finish. So the judge's own
-code walks through each answer in memory, and through the Values that the
-operation took, and counts the parts that are not evaluated yet and the
-functions. You may have no more of either than the
-reference.
+code walks through each answer in memory, and through the Values that were made
+for the operation, and counts the parts that are not evaluated yet and the
+functions. You may have no more of either than the reference, and the reference
+has none.
 
 If the reference itself fails a check, the run stops as a fault of the judge,
 not of your code.
@@ -66,10 +67,9 @@ Someone else's patch is code from a stranger: read it before you run it.
 ## Can the numbers be wrong?
 
 The score is a count of instructions, and both builds do the same operations in
-the same job. What it costs to make their inputs is measured apart, and a build
-that spends more on that than the upstream code pays the difference
+the same job. Everything that a build does for them is in its count
 ([SCORING.md](SCORING.md), "Counting"). [THREAT_MODEL.md](THREAT_MODEL.md) has
-how far scores of identical code differ, and what review has to look for. Garbage collection is kept out of the
+how far scores of identical code differ. Garbage collection is kept out of the
 count, because whether one falls into it is chance. A record is not taken from a
 pull request: it takes two more runs on `main`, with fresh seeds, and both must
 clear the bar ([SCORING.md](SCORING.md)).

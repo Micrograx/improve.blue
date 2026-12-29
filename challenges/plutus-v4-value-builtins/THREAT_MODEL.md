@@ -16,25 +16,25 @@ trust model that all challenges share.
   `CB_SEED`, which cb draws after the build. Policies, tokens, amounts, operands
   and array contents are all drawn from it, so there is no fixed table of
   answers to learn. Some things are the same on every run: the kinds of
-  operation and their number, the sizes of the values, the four grid values
-  (8, 32, 128 and 256 policies), and the operations at the limits. A builtin
-  that is wrong only on a shape that no run makes would pass. Review reads for
-  that: a fast path must be right for every input.
-- Caching or precomputation across cases: a repetition runs the same operations
-  on the same inputs, 20 times. There are three places to keep an answer.
-  - *Mutable memory.* The source policy refuses it (`IORef`, `unsafePerformIO`
-    and its relatives, `GHC.Exts`, `foreign import`).
-  - *A `Value`.* Its fields are the candidate's to choose. So no `Value` lives
-    longer than one operation. The harness loads the workload as plain data that
-    no code of a candidate has touched, and makes the Values from it with `pack`:
-    anew in every repetition, and one for each operation that takes one. An
-    answer stored there can help once. What it costs to store is in the count,
-    as far as the candidate's `pack` costs more than the reference's. The rest is
-    under "What it cannot defend against".
-  - *A top-level constant.* GHC evaluates it once and keeps it. Its cost is
-    counted in the first repetition, and so is spread over 20. This is a known
-    limit. A constant cannot depend on the inputs, which are drawn after the
-    build, so it can hold a table that is the same for every seed, and no answer.
+  operation and their number, the sizes of the first Values, and the operations
+  at the limits. A builtin that is wrong only on a shape that no run makes would
+  pass. Review reads for that: a fast path must be right for every input.
+- Caching or precomputation across cases: no operation is asked twice on the
+  same contents, so there is no answer to keep for the next time. The two places
+  that code could keep something in are these; the source policy refuses mutable
+  memory (`IORef`, `unsafePerformIO` and its relatives, `GHC.Exts`,
+  `foreign import`).
+  - *A `Value`.* Its fields are the candidate's to choose, and a `Value` may
+    serve several operations. All that is stored in it was made inside the
+    count, by an operation of the workload. No scored `Value` comes from
+    anywhere else, and nothing but the start of the program is taken off. What
+    is left is one builtin's work that another can use. That is honest: a script
+    would have the same gain, and it is charged.
+  - *A top-level constant.* GHC evaluates it once and keeps it, so its cost is
+    spread over the 20 repetitions. This is a known limit. It can hold a table
+    that is the same for every seed. It can hold no answer: every policy, token
+    and amount is drawn after the build. A lazy table could remember what it was
+    asked, but each repetition reads Data with other amounts.
 - Reading the reference or the grader from the submission: the reference is
   another program, run in another process. The source policy leaves the two
   files no way to read a file, so they cannot open it, the workload file or
@@ -46,9 +46,11 @@ trust model that all challenges share.
   allocates are GHC's figure, which goes to a file of the judge's. The harness
   does print its own wall time, and the guard uses that. It can only refuse a
   submission, never raise a score. A program that ends early or crashes prints
-  no time, and is refused. An operation that puts its work off is caught by the
-  harness, which evaluates every answer while the count runs, and by the walk
-  through the heap in verify.
+  no time, and is refused. An operation cannot put its work off to a later one,
+  or past the end: the harness evaluates every result in full, inside the count,
+  before anything reads it. It walks through what `unpack` returns with code of
+  its own, the same for both builds. Verify's walk through the heap finds what
+  that cannot see, such as a field that is not exported.
 - Writing the score file or printing a fake metric: the harness prints the
   digests that verify compares, and the candidate's code is in the same program.
   What keeps the two apart is the source policy: without files, the network,
@@ -82,21 +84,18 @@ trust model that all challenges share.
 
 ## What it cannot defend against
 
-- **Work hidden behind a cheaper `pack`.** The score takes the cost of making the
-  Values off: the reference's, or the candidate's own if that is lower. A cheaper
-  `pack` earns nothing by itself, since it is no builtin. But it leaves room: up
-  to the reference's cost, extra work in `pack` is not counted. It can pay once
-  at most for each time it is done, and `pack` cannot know what a `Value` is for,
-  so little of it pays. In our trials such code still scored up to 1.019 (Linux
-  aarch64, 2026-12-29), which is over the bar of 1%. So the score shows both
-  costs, `build_instructions` and `reference_build_instructions`. When the first
-  is the lower one, or `pack` has changed at all, review must find out what
-  `pack` leaves in a `Value`, and why.
-- **A wrong answer that no operation draws.** Both programs are compared on 229
-  operations a run, with inputs made in two ways, not proved equal. There is no
-  second, larger set of cases: verify already compares with upstream's code on
-  every case. Before a record is proposed upstream, plutus's own property tests
-  should be run on it.
+- **A constant that is worth its cost only 20 times over.** See above. A table of
+  that kind must be useful for any input, and review asks what it is for.
+- **Repetitions that are nearly alike.** Only the amounts differ between them,
+  not the policies, the tokens or the order. Something that depended on those
+  alone could be remembered. To find it again, code has to read them, which is
+  most of what the builtins do with them.
+- **A wrong answer that no operation draws.** Both programs are compared on 232
+  operations a run, with inputs made in three ways, not proved equal. Verify
+  runs the first of the 20 repetitions, and not the other 19, whose amounts are
+  up to 19 larger. There is no second, larger set of cases: verify already
+  compares with upstream's code on every case. Before a record is proposed
+  upstream, plutus's own property tests should be run on it.
 - **Code fitted to the workload.** The mix of operations and the sizes are
   public. A change can help this mix and not help scripts in general. Review
   reads for code that recognises the workload; the rest is a limit of any
@@ -143,31 +142,28 @@ two protocol versions, and are context, not a goal in this score's unit.
 
 ## Does the score repeat?
 
-The numbers here are for this way of counting: the Values are made anew for each
-operation. **The runner's own are still to come.** Until then they are from one
-container on a laptop (Linux aarch64, 4 CPUs, 2026-12-29), to be replaced before
-the challenge opens.
+The numbers here are for the chains of operations that are scored now. **The
+runner's own are still to come.** Until then they are from one container on a
+laptop (Linux aarch64, 4 CPUs, 2026-12-29), to be replaced before the challenge
+opens.
 
 **The count.** Two builds of the same code scored 1.000000 on each of 41
-seeds: the counts were at most some 40 instructions apart, of 52 to 79
-million. That is what the operations cost the reference, by the seed. Making
-their Values costs it 252 to 314 million.
+seeds. The reference's count was 88 to 110 million instructions, by the seed.
 
 **Garbage collection.** With GHC's own allocation area of 4 MB, a major
-collection falls into the counted part on some seeds and not on others. That was
-measured on a GitHub runner on 2026-12-29, before the Values were made in the
-counted part: it happened on 3 of 41 seeds, and one collection was 4.18 to 4.20
-million instructions, more than the bar is worth. Code that allocates a little
-more or less can move one into the counted part or out of it, and would win or
-lose that by chance. So the counted runs have an area of 256 MB. The reference
-allocates 78 to 99 MB in the counted part, and none of the 41 seeds had a
+collection falls into the counted part on some seeds and not on others. That
+was measured on a GitHub runner on 2026-12-29, with an earlier workload: it
+happened on 3 of 41 seeds, and one collection was 4.18 to 4.20 million
+instructions, more than the bar is worth. Code that allocates a little more or
+less can move one into the counted part or out of it, and would win or lose
+that by chance. So the counted runs have an area of 256 MB. The reference
+allocates 27 to 33 MB in the counted part, and none of the 41 seeds had a
 collection there. The timed runs keep GHC's own setting.
 
-**The time.** In 22 full scores of identical code, `wall_speedup` was between
-0.933 and 1.020. Fifteen settled at the first attempt, six at the second or
-third, and one not at all: it ended as `unstable`. The laptop was busy with
-other work, and went to sleep during some of them, so this says little about a
-runner. A score took 27 to 74 seconds.
+**The time.** In ten full scores of identical code, `wall_speedup` was between
+0.972 and 1.044. Eight settled at the first attempt, one at the second, and
+one not at all: it ended as `unstable`. The laptop had other work, so this
+says little about a runner. A score took 16 to 35 seconds.
 
 ## What does a large outlier (+100%) trigger?
 
