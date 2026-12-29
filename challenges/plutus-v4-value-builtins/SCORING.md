@@ -62,7 +62,8 @@ starts right after a collection. The reference allocates about 20 MB there, so
 no collection falls inside it. With GHC's own setting, 4 MB, a major collection
 would fall inside it on some seeds and not on others. One costs 7 to 11% of the
 count, so it would decide more than your code does. If your build allocates more
-than about 13 times what the reference does, collections happen again, and count.
+than about ten times what the reference does, collections can happen again, and
+then they count.
 
 `allocated` and `reference_allocated` show the bytes that both builds allocate
 in the counted part. They rank nothing, but review looks at them.

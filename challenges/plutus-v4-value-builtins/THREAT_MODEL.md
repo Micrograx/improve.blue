@@ -161,7 +161,9 @@ win or lose that by chance. A minor collection was 0.02 to 0.06 million.
 
 So the counted runs now have an area of 256 MB, and no collection falls in the
 counted part. Over the 41 seeds the 20 repetitions allocate 16.7 to 23.8 MB; three
-times the most is still 68 MiB. The timed runs keep GHC's own setting.
+times the most is still 68 MiB. With the new area, on Linux aarch64, none of the
+seeds 0 to 199 had a collection there, and four scores of identical code were
+between 1.000006 and 1.000072. The timed runs keep GHC's own setting.
 
 One score of identical code is not explained. It was 1.0226, with the 4 MB area,
 in a container on a busy laptop that also slept during the run (Linux aarch64,
