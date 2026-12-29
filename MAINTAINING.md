@@ -462,11 +462,13 @@ is shared, or still written for one challenge:
   plutus-v4-value-builtins fits them too, from one runner (Intel Xeon
   6975P-C, 4 cores, 2026-12-29): its toolchain built from source in 12.3
   min; a candidate that recompiles 159 modules, 69 s; verify 1.3 s; bench 16
-  s. So Submission's score job takes an estimated 3 min with a pinned
-  toolchain (its download and unpacking, about a minute, are a guess) and 15
-  without, of 45; Accept's, which builds and scores the record too, 5 and 16,
-  of 75; and its leg of the challenges job about 20 of 120, with a cold build
-  and `cb preflight` (about 6, from the same times). `build.sh` gives GHC 15
+  s. (Bench has since come to make its inputs in every repetition: 32 to 38 s
+  on a laptop, not measured on a runner yet.) So Submission's score job
+  takes an estimated 3 min with a pinned toolchain (its download and
+  unpacking, about a minute, are a guess) and 15 without, of 45; Accept's,
+  which builds and scores the record too, 5 and 16, of 75; and its leg of
+  the challenges job about 20 of 120, with a cold build and `cb preflight`
+  (about 6, from the same times). `build.sh` gives GHC 15
   minutes for a submission, and refuses one that needs more. With that and
   the judge's own limits, a submission at every limit takes about 38 min with
   a pinned toolchain, and about 50 without: over Submission's 45. The job's

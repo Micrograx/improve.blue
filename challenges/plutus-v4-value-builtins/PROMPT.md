@@ -62,7 +62,10 @@ The full lists are in [RULES.md](RULES.md). In short:
 - **No** `foreign import`, and no line that starts with `#`.
 
 Review reads every record. Code that recognises the judge's workload, or that
-moves work to where the judge does not count it, is not a valid record.
+moves work to where the judge does not count it, is not a valid record. The judge
+makes every `Value` with `pack`, anew for each operation: a `pack` that costs
+more than the baseline's is charged to you in full, and one that costs less earns
+nothing ([SCORING.md](SCORING.md), "Counting").
 
 ## What you must beat, and what you can build on
 
@@ -121,8 +124,8 @@ To see which builtins your change helps, and which it hurts:
 CB_PER_BUILTIN=1 cb score plutus-v4-value-builtins
 ```
 
-`metrics.per_builtin` then has the instructions of each one. Do not trust
-a difference of less than about 7,000 instructions for one builtin.
+`metrics.per_builtin` then has the instructions of each one. A builtin that you
+did not touch can move a little, because GHC compiled it differently.
 
 Before you suggest submitting, bring the record up to date and compare with it
 (`upstream` is this repository; in a clone of it, use `origin`). Tell your

@@ -108,10 +108,11 @@ submission.
     refuses what would let a submission do that: Template Haskell,
     quasi-quotes, compiler options and plugins, rewrite rules and the C
     preprocessor. It also refuses what would let the compiled code do more
-    than compute an answer: foreign calls, the modules for input, output and
-    raw memory, and more uses of a name with `unsafe` in it than upstream's
-    file has. The gate checks this first, and the `score` job again. The lists
-    are in the challenge's
+    than compute an answer: foreign calls, the modules for files, the network
+    and raw memory, and more uses of a name with `unsafe` in it than
+    upstream's file has. Writing text to stderr is still possible, and the
+    judge decides nothing by it. The gate checks this first, and the
+    `score` job again. The lists are in the challenge's
     [`RULES.md`](challenges/plutus-v4-value-builtins/RULES.md).
   - *The build* runs GHC as the job's own user in the same build sandbox as
     the C challenges': no network, no `sudo`, its own process namespace, and

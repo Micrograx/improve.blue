@@ -124,7 +124,7 @@ It writes `score.json`: read `status` and `reason` there, since it exits 0
 even when the submission fails. It prints nothing until it is done. With the
 toolchain in place, a change to `Value.hs` takes one to three minutes to
 compile, since much of plutus-core depends on it. Verify then takes a few
-seconds, and the score 15 seconds or more.
+seconds, and the score half a minute or more.
 
 What you may see in `score.json`:
 
@@ -143,10 +143,11 @@ CB_PER_BUILTIN=1 cb score plutus-v4-value-builtins
 ```
 
 The numbers are in `metrics.per_builtin` in `score.json`: `candidate_ir` is your
-count and `reference_ir` the reference's. In a run of unchanged code the two
-differed by up to 7,000 instructions, so do not trust a smaller difference for
-one builtin. That matters for the builtins with small counts, such as
-`assetCount`.
+count and `reference_ir` the reference's, both without making the inputs. For
+unchanged code the two were equal on one machine (Linux aarch64). But GHC may
+compile one function differently because you changed another, so a builtin that
+you did not touch can move a little. That shows most in the builtins with small
+counts, such as `assetCount`.
 
 `cb score` on your own machine compiles and runs the code as you, outside the
 sandboxes that CI has. With `--against-record` that includes the record's code,
@@ -215,9 +216,10 @@ stops if you already have a `work/plutus-v4-value-builtins/`, as you do after
   `the candidate did not compile within 15 minutes`.
 - **At verify:** an answer that differs from the reference's on any of the 229
   operations; an operation that fails where the reference's succeeds, or the
-  other way round; a `Value` whose bookkeeping does not match its contents; an
-  answer with more unevaluated parts than the reference's; a crash; a run of
-  more than 120 seconds.
+  other way round; a `Value` whose bookkeeping does not match its contents,
+  whether it is an answer or made by `pack` or `insertCoin` for an operation; more
+  unevaluated parts than the reference's in either; a crash; a run of more than
+  120 seconds.
 - **At the score:** a guard of `regressed` (your build is more than 8% slower
   in wall time); a crash; a run of more than 300 seconds under Callgrind or 15
   seconds without it.

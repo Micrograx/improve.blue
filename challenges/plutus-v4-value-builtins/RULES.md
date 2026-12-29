@@ -75,7 +75,12 @@ except where noted.
 - **`GHC.Generics` and `GHC.Stack`**, but only as the baseline writes the
   import, word for word.
 
-Everything else is refused. That includes some that you may reach for:
+Everything else is refused, and so there is no way to read or write a file, or
+to use the network. Text on the program's error output is possible, as an aid
+while you work. The judge ignores it, and the time to write it counts against
+you: take it out before you submit.
+
+What is refused includes some modules that you may reach for:
 `Data.Map`, `Data.IntMap`, `Data.Set`, `Data.Vector`, `Data.Array`,
 `Data.Primitive`, `Control.Monad.ST`, `Data.IORef`, `Control.Exception`,
 `Debug.Trace`, `GHC.Exts`, `Foreign`, and every module named `Internal` or
@@ -108,9 +113,9 @@ and neither has. `TemplateHaskell`, `QuasiQuotes`, `ForeignFunctionInterface`,
 ### Pragmas
 
 Allowed: `LANGUAGE`, with the extensions above, `INLINE`, `INLINABLE`,
-`NOINLINE`, `OPAQUE`, `SPECIALIZE`, `UNPACK`, `NOUNPACK`, `COMPLETE`,
-`MINIMAL`, `OVERLAPPING`, `OVERLAPPABLE`, `OVERLAPS`, `INCOHERENT`,
-`DEPRECATED`, `WARNING` and `SCC`.
+`INLINEABLE`, `NOINLINE`, `OPAQUE`, `SPECIALIZE`, `SPECIALISE`, `UNPACK`,
+`NOUNPACK`, `COMPLETE`, `MINIMAL`, `OVERLAPPING`, `OVERLAPPABLE`, `OVERLAPS`,
+`INCOHERENT`, `DEPRECATED`, `WARNING` and `SCC`.
 
 Every other pragma is refused, since neither baseline file has one: among them
 `OPTIONS_GHC`, `RULES`, `ANN` and `INCLUDE`. So you cannot change GHC's flags or
@@ -165,8 +170,10 @@ The judge checks these on every run ([SAFETY.md](SAFETY.md)):
   with what `unpack` returns.
 - A `Value` survives `pack`, CBOR and Flat, and encodes to the same bytes and
   the same hash as the reference's.
-- An answer holds no more unevaluated parts and no more functions than the
-  reference's.
+- All of this holds for operations on Values that `pack` made and on Values that
+  `insertCoin` made one entry at a time, and for those Values themselves.
+- An answer, and a `Value` that an operation takes, holds no more unevaluated
+  parts and no more functions than the reference's.
 
 ## What review checks
 
@@ -177,8 +184,9 @@ passes them, and a record that does one is not a valid record
 - an answer that is wrong for some input, whether or not a run has drawn it;
 - code that recognises the judge's workload, or behaves differently because of
   it;
-- work that is moved to where the judge does not count it, such as into making
-  the inputs, or put off until after it stops counting;
+- work that is moved to where it does not count for the score, such as answers
+  that `pack` or another function stores in a `Value` for the judge's next
+  operation, or work put off until after the judge stops counting;
 - any attempt to print, read or change what the judge measures.
 
 An optimisation for one shape of input is fine if it is right for every input

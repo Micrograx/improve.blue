@@ -67,17 +67,18 @@ judge_note = "The judge checks the source policy, compiles plutus-core and its o
 [scoring]
 formula = "speedup = reference instructions ÷ your instructions, for the same 182 operations"
 explain = [
-  "Valgrind's Callgrind counts the instructions of both programs on the same 182 operations, drawn from a fresh seed. A count with no operations is taken off, so starting the program does not count.",
-  "Allocating memory is counted, garbage collection is not: one collection is worth 7 to 11% of the count, and whether one falls into it is chance. The counted runs have enough memory to need none.",
-  "Before that, both programs run 229 operations, those 182 and 47 that test limits and malformed input. Every answer must match.",
+  "Valgrind's Callgrind counts the instructions of both programs on the same 182 operations, drawn from a fresh seed. Every Value that an operation takes is made anew for it, so nothing that is stored in one can help twice.",
+  "Making those Values is no builtin, so what it costs the upstream code is taken off both counts. If your code makes them at a higher cost, you pay the difference. A lower cost earns nothing.",
+  "Allocating memory is counted, garbage collection is not: whether a collection falls into the count is chance, and one is worth more than the bar. The counted runs have enough memory to need none.",
+  "Before that, both programs run 229 operations, those 182 and 47 that test limits and malformed input. They do so twice, with inputs made in two ways. Every answer must match.",
   "Both are then timed without Callgrind, in mirrored blocks. The time is not ranked, but a build that is more than 8% slower than the reference is refused.",
-  "Ten scores of identical code on one runner were between 0.999896 and 1.000158. The bar for a record is 1%.",
+  "Two builds of the same code scored 1.000000 on each of 41 seeds on a laptop; the numbers of the official runner are still to come. The bar for a record is 1%.",
 ]
 
 [[checks]]
 group = "Change a Value"
 cases = 94
-catches = "wrong answers of insertCoin, unionValue, scaleValue, keepPolicies and dropPolicies, on 0 to 256 policies"
+catches = "wrong answers of insertCoin, unionValue, scaleValue, keepPolicies and dropPolicies, on 1 to 256 policies"
 
 [[checks]]
 group = "Read a Value"
@@ -127,11 +128,25 @@ key = "instructions"
 label = "Your instructions"
 unit = "instructions"
 better = "lower"
-note = "For 20 repetitions of the 182 operations."
+note = "For 20 repetitions of the 182 operations, without making their inputs."
 
 [[metrics]]
 key = "reference_instructions"
 label = "Reference, instructions"
+unit = "instructions"
+better = "lower"
+note = "The upstream code in the same run."
+
+[[metrics]]
+key = "build_instructions"
+label = "Making the inputs, your build"
+unit = "instructions"
+better = "lower"
+note = "The run that only makes the operations' Values, start of the program included. Only what is over the reference's counts."
+
+[[metrics]]
+key = "reference_build_instructions"
+label = "Making the inputs, reference"
 unit = "instructions"
 better = "lower"
 note = "The upstream code in the same run."

@@ -11,7 +11,9 @@ second promise rests on the source policy and the sandboxes, below.
 
 Every run draws a fresh seed, after your code is compiled, and makes 229
 operations from it. The upstream code and yours each run all of them, and must
-agree on every one.
+agree on every one. They do it twice: first with the Values that the operations
+take made in one step by `pack`, as in the score, and then with the same Values
+made by `insertCoin`, one entry at a time.
 
 | Group | Operations | Catches |
 |---|---|---|
@@ -26,11 +28,13 @@ agree on every one.
 For an operation that returns a `Value`, the judge compares its contents, its
 bookkeeping, its hash and its CBOR and Flat encodings. It also works out the
 bookkeeping again from the contents, and checks that the `Value` survives
-`pack`, CBOR and Flat.
+`pack`, CBOR and Flat. The Values that an operation takes get the same check, and
+must hold exactly the entries they were made from.
 
 An operation can also be cheap because it did not finish. So the judge's own
-code walks through each answer in memory, and counts the parts that are not
-evaluated yet and the functions. You may have no more of either than the
+code walks through each answer in memory, and through the Values that the
+operation took, and counts the parts that are not evaluated yet and the
+functions. You may have no more of either than the
 reference.
 
 If the reference itself fails a check, the run stops as a fault of the judge,
@@ -44,8 +48,11 @@ left unevaluated.
 ## What stops the code from doing harm
 
 1. **Before it is compiled**, `cb` checks the source against a list of what is
-   allowed. Code that runs inside the compiler, calls to C, input and output,
-   and raw memory access are not on it ([RULES.md](RULES.md)).
+   allowed. Code that runs inside the compiler, calls to C, reading or writing
+   files, the network and raw memory access are not on it ([RULES.md](RULES.md)).
+   One thing remains: the code can write text to the program's error output. The
+   judge decides nothing by that text, and stops a program that writes more than
+   64 MiB.
 2. **While it is compiled**, it is in cb's build sandbox: no network, no `sudo`
    and no token. It has 15 minutes.
 3. **When it runs**, verify and score run as a user without rights, with no
@@ -59,8 +66,10 @@ Someone else's patch is code from a stranger: read it before you run it.
 ## Can the numbers be wrong?
 
 The score is a count of instructions, and both builds do the same operations in
-the same job. On the runner, scores of identical code differed by at most 0.016%
-([THREAT_MODEL.md](THREAT_MODEL.md)). Garbage collection is kept out of the
+the same job. What it costs to make their inputs is measured apart, and a build
+that spends more on that than the upstream code pays the difference
+([SCORING.md](SCORING.md), "Counting"). [THREAT_MODEL.md](THREAT_MODEL.md) has
+how far scores of identical code differ, and what review has to look for. Garbage collection is kept out of the
 count, because whether one falls into it is chance. A record is not taken from a
 pull request: it takes two more runs on `main`, with fresh seeds, and both must
 clear the bar ([SCORING.md](SCORING.md)).

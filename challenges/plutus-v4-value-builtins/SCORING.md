@@ -38,6 +38,10 @@ amounts and the choice of operands are drawn from the seed.
 - **Arrays** have 256 byte strings of 16 bytes. `multiIndexArray` reads 4 to
   512 of them at a time.
 
+Every `Value` that an operation takes is made just before it, by `pack`, and
+serves that one operation. This happens again in each repetition. So work that
+your code stores in a `Value` while it is made can help one operation at most.
+
 The operations are not weighted: one that needs many instructions counts for
 more than one that needs few. `CB_PER_BUILTIN=1` shows the split
 ([SUBMITTING.md](SUBMITTING.md), step 3).
@@ -45,31 +49,44 @@ more than one that needs few. `CB_PER_BUILTIN=1` shows the split
 ## Counting
 
 Valgrind's Callgrind counts the instructions of a whole run of the program
-(`Ir`). The judge runs each build twice: once with 20 repetitions of the 182
-operations, and once with none. The difference is what the operations cost,
-without starting the program and reading the workload.
+(`Ir`). The judge runs each program twice:
+
+- `bench` makes the Values and runs the 182 operations, 20 times over;
+- `build` only makes the Values, also 20 times over.
 
 ```text
-instructions = Ir(20 repetitions) - Ir(0 repetitions)
+reference instructions = bench(reference) - build(reference)
+your instructions      = bench(yours)     - the smaller of build(yours) and build(reference)
 ```
+
+This takes off starting the program, reading the workload and making the Values.
+Making them costs the reference four to five times what the operations do, and
+`pack` is not a builtin. Left in, it would hide most of what you gain.
+
+- **If your build makes Values at a higher cost than the reference, you pay the
+  difference in full.** A field that `pack` has to fill is not free, and neither
+  is work that you move there.
+- **If it makes them at a lower cost, that earns nothing.** Otherwise a faster
+  `pack` alone would score, without any faster builtin.
 
 Every answer is evaluated while the judge counts: a `Value` with its
 bookkeeping, and everything else in full.
 
 **Allocating memory is in the count. Garbage collection is not.** The counted
 runs have an allocation area of 256 MB (GHC's `-A256m`), and the counted part
-starts right after a collection. The reference allocates about 20 MB there, so
-no collection falls inside it. With GHC's own setting, 4 MB, a major collection
-would fall inside it on some seeds and not on others. One costs 7 to 11% of the
-count, so it would decide more than your code does. If your build allocates more
-than about ten times what the reference does, collections can happen again, and
-then they count.
+starts right after a collection. The reference allocates 78 to 99 MB there,
+most of it for the Values, so no collection falls inside it. With GHC's own
+setting, 4 MB, a major collection would fall inside it on some seeds and not
+on others, and would decide more than your code does. If your build allocates
+more than about two and a half times what the reference does, collections can
+happen again, and then they count.
 
 `allocated` and `reference_allocated` show the bytes that both builds allocate
-in the counted part. They rank nothing, but review looks at them.
+for the operations, worked out as the instructions are. They rank nothing, but
+review looks at them.
 
-Ten scores of identical code on one runner were between 0.999896 and 1.000158
-([THREAT_MODEL.md](THREAT_MODEL.md), "Does the score repeat?").
+How far scores of identical code differ is in
+[THREAT_MODEL.md](THREAT_MODEL.md), "Does the score repeat?".
 
 ## The wall-time guard
 
@@ -79,11 +96,15 @@ clearly slower is refused.
 
 - After one run of each to warm up, it makes 4 blocks of 4 runs. Each block has
   two runs of the reference and two of yours, in mirrored order.
-- One run does the 182 operations 600 times.
+- One run makes the Values and does the 182 operations 600 times. It times both
+  parts, each by itself.
+- Two things are compared in a block: the time of the operations alone, and the
+  time of the operations with the making of their Values. The one where your
+  build does worse is the block's ratio.
 - `wall_speedup` is the geometric mean of the blocks' ratios.
-- If the times of one build, or the blocks, differ by more than 8%, the
-  measurement is unstable. The judge tries up to 3 times and takes the first
-  stable one.
+- If the operations' times of one build, or the blocks, differ by more than
+  8%, the measurement is unstable. The judge tries up to 3 times and takes the
+  first stable one.
 - These runs use GHC's own memory settings, so garbage collection is in the
   time. A build that makes much more garbage is refused only if that makes it
   more than 8% slower than the reference.
@@ -132,6 +153,8 @@ Checked in this order:
 ## Shown, never ranked
 
 - `instructions` and `reference_instructions`: the two counts.
+- `build_instructions` and `reference_build_instructions`: the two whole `build`
+  runs. If yours is the lower one, review asks where the difference went.
 - `allocated` and `reference_allocated`: the bytes that the counted operations
   allocate.
 - `wall_speedup`, and what the guard saw: `wall_rel_mad_candidate`,
