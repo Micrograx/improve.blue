@@ -52,6 +52,18 @@ class Reference(unittest.TestCase):
         # (addresses, the environment), whatever the repetitions: far below a scored percent.
         self.assertLess(abs(scored - again) / (scored - load), 0.001)
 
+    def test_no_collection_falls_in_the_counted_part(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            path = pathlib.Path(td) / "score.wl"
+            # With GHC's default area 12, 35 and 106 have a major one there.
+            for seed in (1, 12, 35, 106):
+                judge.write_workload_file(judge.generate_workload(seed, include_adversarial=False), path)
+                load, work = (
+                    judge._rts_figure(judge.REF_BIN, path, reps, "num_GCs", is_ref=True)
+                    for reps in (0, judge.CALLGRIND_REPS)
+                )
+                self.assertEqual(load, work, seed)
+
 
 if __name__ == "__main__":
     unittest.main()

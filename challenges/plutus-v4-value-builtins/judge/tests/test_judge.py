@@ -74,6 +74,38 @@ class Score(Outcome):
         self.assertEqual(out["metrics"]["speedup"], 2.0)
         self.assertEqual(out["metrics"]["guard"], "pass")
 
+    def test_the_counted_runs_have_room_for_no_collection_and_the_others_ghcs_default(self) -> None:
+        area = ["+RTS", "-A256m", "-RTS"]
+        with fakes.installed(judge), fakes.recorded(judge) as seen, mock.patch.dict(os.environ, CB_PER_BUILTIN="1"):
+            fakes.run(judge, "verify")
+            fakes.run(judge, "score")
+        counted = [c for c in seen if c[0] == "valgrind"]
+        # Both programs, with and without repetitions, for the score and each builtin.
+        self.assertEqual(len(counted), 4 * (1 + len(judge.BUILTINS_ALL)))
+        for command in counted:
+            self.assertEqual(command[-3:], area, command)
+            self.assertNotIn("+RTS", command[:-3])
+        others = [c for c in seen if c[0] != "valgrind" and "--machine-readable" not in c]
+        self.assertEqual({c[1] for c in others}, {"digest", "nf", "bench"})
+        for command in others:
+            self.assertNotIn("+RTS", command)
+
+    def test_what_both_allocate_is_shown_without_loading_and_ranks_nothing(self) -> None:
+        with fakes.installed(judge):
+            code, out = fakes.run(judge, "score")
+        self.assertEqual(code, 0, out)
+        metrics = out["metrics"]
+        self.assertEqual((metrics["allocated"], metrics["reference_allocated"]), (7000, 3000))
+        self.assertEqual((metrics["speedup"], metrics["guard"]), (2.0, "pass"))
+
+    def test_an_allocation_that_is_none_is_a_fault_of_whose_it_was(self) -> None:
+        for behaviour in ("allocates-nothing", "allocates-without-a-figure", "allocates-an-odd-figure"):
+            with self.subTest(behaviour):
+                with fakes.installed(judge, candidate=behaviour):
+                    self.assertIn("allocat", self.assert_refused("score"))
+                with fakes.installed(judge, reference=behaviour):
+                    self.assertIn("allocat", self.assert_infra("score"))
+
     def test_a_candidate_that_does_no_counted_work_is_refused(self) -> None:
         with fakes.installed(judge, candidate="no-work"):
             self.assert_refused("score")

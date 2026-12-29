@@ -27,6 +27,18 @@ if [ -n "${UNDER_CALLGRIND:-}" ]; then
     esac
     exit 0
 fi
+# bench WORKLOAD REPS +RTS ... -t --machine-readable -RTS: 500 bytes to load the
+# workload, and 3000 (reference) or 7000 (candidate) to run it.
+case " $* " in *" +RTS "*" -t "*)
+    case $3:$0 in 0:*) n=500 ;; */reference) n=3500 ;; *) n=7500 ;; esac
+    case $behaviour in
+    allocates-nothing) n=500 ;;
+    allocates-without-a-figure) exit 0 ;;
+    allocates-an-odd-figure) n=many ;;
+    esac
+    echo " [(\"bytes allocated\", \"$n\")" >&2
+    echo ' ,("num_GCs", "0")]' >&2 ;;
+esac
 case $1:$behaviour in
 bench:bench-fails | digest:digest-fails) echo "no luck" >&2; exit 1 ;;
 bench:bench-hangs | digest:digest-hangs) exec sleep 60 ;;
@@ -95,6 +107,20 @@ def impatient(judge, role: str, program: str):
 
     with mock.patch.object(judge.subprocess, "run", run):
         yield given
+
+
+@contextlib.contextmanager
+def recorded(judge):
+    """Yields the list of the commands that the judge runs."""
+    real_run = judge.subprocess.run
+    seen: list[list[str]] = []
+
+    def run(cmd, **options):
+        seen.append(list(cmd))
+        return real_run(cmd, **options)
+
+    with mock.patch.object(judge.subprocess, "run", run):
+        yield seen
 
 
 def run_all(judge, command: str) -> tuple[int, dict, str]:

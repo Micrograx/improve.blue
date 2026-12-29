@@ -44,6 +44,11 @@ MAX_INDEX_COUNT = 1024
 WALL_REPS = int(os.environ.get("CB_WALL_REPS", "600"))
 CALLGRIND_REPS = int(os.environ.get("CB_CALLGRIND_REPS", "20"))
 WALL_ATTEMPTS = 3
+# The counted runs' allocation area, not the timed ones'. With GHC's own 4 MB a
+# major garbage collection falls in the counted part on some seeds, by chance,
+# and is 7 to 11% of the count. The counted part starts after a collection and
+# has none while it allocates less than this (the reference: about 20 MB).
+COUNT_AREA = "-A256m"
 # Seconds for one run of a binary.
 VERIFY_TIMEOUT = 120
 CALLGRIND_TIMEOUT = 300
@@ -460,8 +465,8 @@ def _fault(is_ref: bool) -> type[RuntimeError]:
     return InfraError if is_ref else Refusal
 
 
-def _run(cmd: list[str], exe: pathlib.Path, timeout: int, is_ref: bool) -> str:
-    """The stdout of `cmd`, which runs `exe` (itself, or under valgrind)."""
+def _run(cmd: list[str], exe: pathlib.Path, timeout: int, is_ref: bool) -> subprocess.CompletedProcess[str]:
+    """`cmd`, which runs `exe` (itself, or under valgrind) and has succeeded."""
     what = exe.name if cmd[0] == str(exe) else f"{exe.name} under {cmd[0]}"
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout)
@@ -469,11 +474,11 @@ def _run(cmd: list[str], exe: pathlib.Path, timeout: int, is_ref: bool) -> str:
         raise _fault(is_ref)(f"{what}: over {timeout} s") from None
     if proc.returncode != 0:
         raise _fault(is_ref)(f"{what} exited {proc.returncode}: {proc.stderr[-300:]}")
-    return proc.stdout
+    return proc
 
 
 def _run_bin_lines(exe: pathlib.Path, subcmd: str, wl_path: pathlib.Path, *, is_ref: bool = False) -> list[str]:
-    return _run([str(exe), subcmd, str(wl_path)], exe, VERIFY_TIMEOUT, is_ref).splitlines()
+    return _run([str(exe), subcmd, str(wl_path)], exe, VERIFY_TIMEOUT, is_ref).stdout.splitlines()
 
 
 def _parse_nf(line: str) -> tuple[int, int] | None:
@@ -498,6 +503,7 @@ def _callgrind_ir(
         ]
         if filt != "all":
             cmd.append(filt)
+        cmd += ["+RTS", COUNT_AREA, "-RTS"]
         _run(cmd, exe, CALLGRIND_TIMEOUT, is_ref)
         m = re.search(rb"^(?:summary|totals):\s+(\d+)", cg_path.read_bytes(), re.M)
         if not m:
@@ -507,8 +513,26 @@ def _callgrind_ir(
         cg_path.unlink(missing_ok=True)
 
 
+def _rts_figure(exe: pathlib.Path, wl_path: pathlib.Path, reps: int, name: str, *, is_ref: bool = False) -> int:
+    """One figure of GHC's own statistics for a run with the counted runs' setting."""
+    rts = ["+RTS", COUNT_AREA, "-t", "--machine-readable", "-RTS"]
+    err = _run([str(exe), "bench", str(wl_path), str(reps), *rts], exe, WALL_TIMEOUT, is_ref).stderr
+    m = re.search(rf'\("{re.escape(name)}", "(\d+)"\)', err)
+    if not m:
+        raise _fault(is_ref)(f"{exe.name} reported no {name!r}, for what it allocates: {err[-100:]!r}")
+    return int(m.group(1))
+
+
+def _allocated(exe: pathlib.Path, wl_path: pathlib.Path, *, is_ref: bool = False) -> int:
+    """The bytes that the counted repetitions allocate."""
+    load, work = (_rts_figure(exe, wl_path, r, "bytes allocated", is_ref=is_ref) for r in (0, CALLGRIND_REPS))
+    if work <= load:
+        raise _fault(is_ref)(f"{exe.name} allocated nothing in {CALLGRIND_REPS} repetitions: {load}, {work}")
+    return work - load
+
+
 def _wall_seconds(exe: pathlib.Path, wl_path: pathlib.Path, reps: int, *, is_ref: bool = False) -> float:
-    out = _run([str(exe), "bench", str(wl_path), str(reps)], exe, WALL_TIMEOUT, is_ref)
+    out = _run([str(exe), "bench", str(wl_path), str(reps)], exe, WALL_TIMEOUT, is_ref).stdout
     try:
         seconds = float(out.split()[-1])
     except (IndexError, ValueError):
@@ -716,6 +740,9 @@ def score(seed: int) -> dict[str, Any]:
             if ir <= 0:
                 raise _fault(is_ref)(f"non-positive Callgrind Ir delta of the {role}: {ir}")
 
+        allocated_ref = _allocated(REF_BIN, wl_path, is_ref=True)
+        allocated_cand = _allocated(CAND_BIN, wl_path)
+
         per_builtin: dict[str, dict[str, Any]] = {}
         if os.environ.get("CB_PER_BUILTIN") == "1":
             for b in BUILTINS_ALL:
@@ -743,6 +770,8 @@ def score(seed: int) -> dict[str, Any]:
             "speedup": round(ir_ref / ir_cand, 6),
             "instructions": ir_cand,
             "reference_instructions": ir_ref,
+            "allocated": allocated_cand,
+            "reference_allocated": allocated_ref,
             **wall_info,
             "n_ops": len(wl["ops"]),
             "per_builtin": per_builtin,
