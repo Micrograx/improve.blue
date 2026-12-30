@@ -185,7 +185,7 @@
     }).catch(function () { /* no state: the link to GitHub stays */ });
   }
 
-  // the header's Challenges menu: a click outside it, Escape or the focus leaving it closes it
+  // the header's menus: a click outside it, Escape or the focus leaving it closes it
   function menus() {
     var list = document.querySelectorAll("details.menu");
     // Closes every open menu that `target` is outside of (any, when `all`); the focus goes

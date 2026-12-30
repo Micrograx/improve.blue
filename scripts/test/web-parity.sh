@@ -17,7 +17,7 @@
 # What web/ adds and cb does not have is allowed, and only that: each <slug>/frontier.json is
 # left out of web/'s file list, and the one `--from record` line web/'s <slug>/agent.md has
 # (brief.ts `fromRecordNote`, with the blank line after it) is taken out before comparing, and
-# so is the Challenges menu's "Friends" group (web/src/friends.ts) in each of web/'s pages. The
+# so is the "Friends' challenges" menu (web/src/friends.ts) in each of web/'s pages. The
 # "Get the record" box needs the export step's record.json, which this script never runs.
 # Exits 0 only when everything compared is equal; otherwise it prints each differing path and
 # the first 40 lines of `diff -u`. --repo defaults to the repository this script is in; web/ is
@@ -159,7 +159,7 @@ while IFS= read -r f; do
       ;;
     *.html)
       b=$TMP/page.html
-      perl -0pe 's{<p class="mgroup">Friends</p>(?:<a href="https://[^"]*" class="mi" rel="noopener noreferrer">.*?</a>)+}{}gs' "$B/$f" >"$b"
+      perl -0pe 's{<details class="menu"><summary>Friends[^<]* challenges .*?</details>}{}gs' "$B/$f" >"$b"
       ;;
   esac
   if ! cmp -s "$A/$f" "$b"; then

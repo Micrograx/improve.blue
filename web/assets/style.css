@@ -124,7 +124,7 @@ main, .site-footer { max-width: 1168px; margin-inline: auto; padding-inline: 24p
 .theme .ti { fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; display: none; }
 .theme:not([data-theme=light]):not([data-theme=dark]) .ti-system, .theme[data-theme=light] .ti-light, .theme[data-theme=dark] .ti-dark { display: block; }
 
-/* The Challenges menu: <details>, so it opens with keyboard and touch and no script */
+/* The header's menus: <details>, so it opens with keyboard and touch and no script */
 .menu { position: relative; margin: 0; }
 .menu > summary { list-style: none; cursor: pointer; display: inline-flex; align-items: center; gap: 5px; }
 .menu > summary::-webkit-details-marker { display: none; }
