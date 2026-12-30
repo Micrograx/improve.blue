@@ -1,20 +1,22 @@
 // What every step of an entry's demo shares: the environment it runs in
 // (chain access, settle, signing; all injectable), the start of a step (a
-// preview tip, pending records resolved), choosing the operator's inputs,
-// running one transaction from draft to confirmation, and checking one
+// tip of the entry's network, pending records resolved), choosing the
+// operator's inputs, running one transaction from draft to confirmation, and checking one
 // refusal. An entry extends Env with its own key and scripts.
 //
 // A dry run (env.submit false) settles and evaluates but never signs with
-// the operator's key, never submits and never writes the results file.
+// the operator's key, never submits and never writes the results file or the
+// contexts file.
 
+import { checkContexts, contextFaults, contextRows, contextsFile, recordContexts } from '../contexts.ts';
 import type { Address, TxOut } from '../ctx.ts';
 import type { Entry } from '../entry.ts';
-import { toHex } from '../hex.ts';
+import { fromHex, toHex } from '../hex.ts';
 import type { Outcome } from '../judge.ts';
-import { KoiosError, type OnChain, type Utxo, type evaluate } from '../koios.ts';
-import { checkHeader, clearPending, confirm, explorerLink, load, recordPending, recordRefusal, type Refusal, type ScriptEntry } from '../results.ts';
+import { KoiosError, type Evaluation, type OnChain, type Utxo } from '../koios.ts';
+import { checkHeader, checkScripts, clearPending, confirm, explorerLink, load, recordPending, recordRefusal, resultsFile, type Refusal, type ScriptEntry } from '../results.ts';
 import type { Built } from '../script.ts';
-import type { Deps, Draft, Settled } from '../settle.ts';
+import { withinTxLimits, type Deps, type Draft, type Settled } from '../settle.ts';
 import type { Plan, PlanOutput } from '../tx.ts';
 import { addressFromBech32 } from '../wallet.ts';
 
@@ -25,7 +27,7 @@ export type Chain = {
   isRegistered(stakeAddress: string): Promise<boolean>;
   txOnChain(hash: string): Promise<OnChain | null>;
   awaitTx(hash: string): Promise<OnChain>;
-  evaluate: typeof evaluate;
+  evaluate(txCborHex: string): Promise<Evaluation>;
   submit(signedCborHex: string): Promise<string>;
   /** Waits until the address's outputs no longer list any of these references (Koios's UTxO view can lag its blocks). */
   awaitSpent(address: string, refs: string[]): Promise<void>;
@@ -44,6 +46,10 @@ export type Env = {
   operator: string; // bech32
   /** The public half of the entry's post-quantum key (an entry adds its signing half or signer to its own Env); begin checks pk against the results header. */
   pq: { pk: Uint8Array; keyHash: Uint8Array };
+  /** The scripts of this run. If the entry gives them, begin refuses a results file whose header lists another (see checkScripts). */
+  runScripts?(): Built[];
+  /** If set, begin stops where the contexts of a recorded step or refusal are missing or another transaction's (see checkContexts), and status says how the contexts file stands. */
+  requireContexts?: boolean;
   log(line: string): void;
 };
 
@@ -110,18 +116,21 @@ export const isConfirmed = (env: Env, step: string): boolean => load(env.entry).
 
 /**
  * The start of every step: a results file that is not another run's record
- * (see checkHeader), a preview tip, and each pending record either found on
- * chain and confirmed, or cleared once it can no longer get there; then,
- * when submitting, refreshHeader (the entry's: it writes the results
- * file's header with setHeader). Returns the slot to give a new
+ * (see checkHeader and checkScripts) and whose contexts are there, where
+ * the entry requires them (Env.requireContexts), a tip of the entry's
+ * network, and each pending record either found on chain and confirmed, or cleared once it can no
+ * longer get there; then, when submitting, refreshHeader (the entry's: it
+ * writes the results file's header with setHeader). Returns the slot to give a new
  * transaction as its upper validity bound.
  */
 export async function begin<E extends Env>(env: E, step: string, refreshHeader?: (env: E) => Promise<void>): Promise<{ validToSlot: number }> {
   try {
     checkHeader(env.entry, env.operator, toHex(env.pq.pk));
+    if (env.runScripts) checkScripts(env.entry, env.runScripts().map((b) => ({ name: b.name, hash: toHex(b.hash) })));
   } catch (e) {
     throw new Stop((e as Error).message, 1);
   }
+  if (env.requireContexts) requireRecordedContexts(env.entry);
   const { slot } = await env.chain.tip();
   for (const rec of load(env.entry).steps.filter((s) => s.status === 'pending')) {
     const onChain = await env.chain.txOnChain(rec.txHash);
@@ -146,6 +155,24 @@ export async function begin<E extends Env>(env: E, step: string, refreshHeader?:
   return { validToSlot: slot + VALIDITY_SLOTS };
 }
 
+/**
+ * Stops if a recorded step or refusal has no contexts, or another
+ * transaction's. Rows of nothing recorded are let be: a step that was not
+ * submitted leaves them, and replaces them when it is run again. So is a
+ * header whose reference outputs are not those of the refusals: refreshHeader,
+ * which can put it right, comes after this.
+ */
+function requireRecordedContexts(entry: Entry): void {
+  const check = checkContexts(entry, resultsFile(entry), contextsFile(entry));
+  const faults = contextFaults({ ...check, extra: [], duplicate: [] });
+  if (faults.length === 0) return;
+  throw new Stop(
+    `${contextsFile(entry)} does not hold the contexts of what ${resultsFile(entry)} records (${faults.join('; ')}). They cannot be made again: ` +
+      'put back the contexts.json of this run, beside its results file',
+    1,
+  );
+}
+
 /** A script as the results header lists it, with the operator's output holding it as a reference script, if any. */
 export function scriptEntry(utxos: Utxo[], b: Built): ScriptEntry {
   const ref = findRef(utxos, b);
@@ -160,17 +187,21 @@ function describe(env: Env, step: string, s: Settled): void {
 }
 
 /** What submitAndConfirm needs of a settled transaction. */
-export type Submission = Pick<Settled, 'cborHex' | 'txId' | 'fee' | 'scripts' | 'resigns' | 'marginBips'> & { validToSlot: number };
+export type Submission = Pick<Settled, 'plan' | 'cborHex' | 'txId' | 'fee' | 'scripts' | 'resigns' | 'marginBips'> & { validToSlot: number };
 
 /**
- * Signs a settled transaction with the operator's key, records it as
- * pending, submits it, waits for it on chain, records it as confirmed, and
- * waits until Koios no longer lists `spent.refs` at `spent.address`.
+ * Signs a settled transaction with the operator's key, saves the contexts
+ * its scripts were evaluated on, records it as pending, submits it, waits
+ * for it on chain, records it as confirmed, and waits until Koios no longer
+ * lists `spent.refs` at `spent.address`.
  * `extra` are the entry's own public fields of the record, such as the leaf
  * of an LMS signature. Returns the transaction's hash.
  */
 export async function submitAndConfirm(env: Env, step: string, s: Submission, spent: { address: string; refs: string[] }, extra: Record<string, unknown> = {}): Promise<string> {
   const signed = env.signWithOperator(s.cborHex);
+  // settle returns only where every script succeeds.
+  const runs = s.scripts.map((r) => ({ name: r.name, purpose: r.purpose, outcome: 'unit' as const, units: r.local }));
+  recordContexts(env.entry, contextRows(env.entry.network, step, 'accept', s.plan, fromHex(s.txId), runs));
   // Recorded before it is submitted: a crash from here on leaves a pending
   // record, which the next run confirms or clears instead of submitting again.
   recordPending(env.entry, {
@@ -183,17 +214,18 @@ export async function submitAndConfirm(env: Env, step: string, s: Submission, sp
     scripts: s.scripts,
     resigns: s.resigns,
     marginBips: s.marginBips,
-    explorer: explorerLink(s.txId),
+    explorer: explorerLink(env.entry.network, s.txId),
     ...extra,
   });
   let hash: string;
   try {
     hash = await env.chain.submit(signed);
   } catch (e) {
-    // A 4xx answer is a refusal (by the node, or Koios's rate limit): the
-    // transaction is in no mempool, so its record can go. Anything else
-    // (a network error, a 5xx) may have reached the node: the record stays.
-    if (e instanceof KoiosError && e.path === '/submittx' && e.status >= 400 && e.status < 500) {
+    // A 4xx answer is a refusal: the transaction is in no mempool, so its
+    // record can go. Anything else (a network error, a 5xx) may have reached
+    // the node: the record stays. So it does for a timeout (408) and a rate
+    // limit (429), which a proxy can answer after it passed the call on.
+    if (e instanceof KoiosError && e.path === '/submittx' && e.status >= 400 && e.status < 500 && e.status !== 408 && e.status !== 429) {
       clearPending(env.entry, s.txId);
       throw new Error(`${step}: the transaction was refused on submission and its pending record cleared: ${e.message}`);
     }
@@ -203,7 +235,7 @@ export async function submitAndConfirm(env: Env, step: string, s: Submission, sp
   env.log(`${step}: submitted ${hash}; waiting for it on chain`);
   const onChain = await env.chain.awaitTx(hash);
   confirm(env.entry, hash, onChain.slot, onChain.declared, onChain.fee, onChain.bytes);
-  env.log(`${step}: confirmed at slot ${onChain.slot}, ${onChain.bytes} bytes: ${explorerLink(hash)}`);
+  env.log(`${step}: confirmed at slot ${onChain.slot}, ${onChain.bytes} bytes: ${explorerLink(env.entry.network, hash)}`);
   if (spent.refs.length > 0) await env.chain.awaitSpent(spent.address, spent.refs);
   return hash;
 }
@@ -234,8 +266,10 @@ export const isRefused = (env: Env, contract: string, caseName: string): boolean
  * A case the contract must refuse, evaluated and never submitted: the
  * contract's local evaluation must fail and Ogmios must refuse the
  * transaction because a script failed (3010). Either accepting stops the
- * step. Recorded when submitting, in one write, with `extra` (an entry's
- * own public fields, such as the leaf of an LMS signature).
+ * step, and so does a script over the transaction limits: that is no refusal
+ * by the contract. Recorded when submitting, in one write, with `extra` (an
+ * entry's own public fields, such as the leaf of an LMS signature), after
+ * the contexts of every script the transaction runs.
  */
 export async function refuse(env: Env, contract: string, caseName: string, plan: Plan, extra: Record<string, unknown> = {}): Promise<void> {
   if (isRefused(env, contract, caseName)) {
@@ -246,12 +280,24 @@ export async function refuse(env: Env, contract: string, caseName: string, plan:
   const runs = env.localUnits(plan, built.txId);
   const own = runs.filter((r) => r.name === contract);
   if (own.length === 0) throw new Error(`refusal ${contract}/${caseName}: the transaction does not run ${contract}`);
+  // A script over the limits has the outcome 'error' too, so this comes first.
+  const over = runs.filter((r) => !withinTxLimits(r.units));
+  if (over.length > 0)
+    throw new Error(
+      `refusal ${contract}/${caseName}: ${over.map((r) => `${r.name} (${r.purpose}) uses mem ${r.units.mem.toLocaleString('en')} cpu ${r.units.cpu.toLocaleString('en')}`).join(', ')}, ` +
+        'over the transaction limits, so this is not a refusal by the contract; nothing is recorded',
+    );
   const failed = own.find((r) => r.outcome !== 'unit');
   if (failed === undefined) throw new Error(`refusal ${contract}/${caseName}: the local evaluation accepts it (${own.map((r) => r.purpose).join(', ')}), so the contract is wrong`);
   const ev = await env.chain.evaluate(built.cborHex);
   if (ev.ok) throw new Error(`refusal ${contract}/${caseName}: Ogmios accepts it (${JSON.stringify(ev.scripts)}), so the contract is wrong`);
   if (!ev.error.startsWith('Ogmios 3010')) throw new Error(`refusal ${contract}/${caseName}: Ogmios refuses it, but not because a script failed: ${ev.error}`);
+  // The words of Plutus's evaluator when a script runs out of units.
+  if (/overspending the budget/i.test(ev.error)) throw new Error(`refusal ${contract}/${caseName}: Ogmios says that a script ran out of its budget, so this is not a refusal by the contract; nothing is recorded: ${ev.error}`);
   const local: Outcome = failed.outcome;
   env.log(`refusal ${contract}/${caseName}: local ${local} (${failed.purpose}); Ogmios ${ev.error.slice(0, 160)}`);
-  if (env.submit) recordRefusal(env.entry, { contract, case: caseName, local, ogmios: ev.error.slice(0, REFUSAL_TEXT), ...extra } as Refusal);
+  if (!env.submit) return;
+  // The contexts first: a refusal on record is not evaluated again.
+  recordContexts(env.entry, contextRows(env.entry.network, `refusal/${contract}/${caseName}`, 'refuse', plan, built.txId, runs));
+  recordRefusal(env.entry, { contract, case: caseName, local, ogmios: ev.error.slice(0, REFUSAL_TEXT), ...extra } as Refusal);
 }

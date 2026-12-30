@@ -9,14 +9,16 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { scriptContext, type Purpose } from './ctx.ts';
+import type { Data } from './data.ts';
 import type { Entry } from './entry.ts';
 import { toHex } from './hex.ts';
 import { evalCases, type Outcome, type Units } from './judge.ts';
-import { evaluate, type Evaluated } from './koios.ts';
+import { evaluate, type Evaluated, type Evaluation } from './koios.ts';
+import type { Network } from './network.ts';
 import type { Built } from './script.ts';
 import { buildUnsigned, minFee, toModel, type Plan } from './tx.ts';
 
-/** Per-transaction limits on preview (maxTxExecutionUnits) and the largest transaction. */
+/** Per-transaction limits on both networks and mainnet (maxTxExecutionUnits) and the largest transaction. */
 export const TX_LIMITS: Units = { mem: 16_500_000, cpu: 10_000_000_000 };
 export const MAX_TX_BYTES = 16_384;
 /** An upper bound on what the operator's one key witness adds to a transaction. */
@@ -46,10 +48,15 @@ export type Deps = {
   build: (plan: Plan) => Promise<{ cborHex: string; txId: Uint8Array; bytes: number }>;
   minFee: (plan: Plan) => Promise<bigint>;
   localUnits: (plan: Plan, txId?: Uint8Array) => LocalRun[];
-  evaluate: typeof evaluate;
+  evaluate: (txCborHex: string) => Promise<Evaluation>;
 };
 
-const realDeps = (entry: Entry): Deps => ({ build: buildUnsigned, minFee, localUnits: (plan, txId) => localUnits(entry, plan, txId), evaluate });
+const realDeps = (entry: Entry): Deps => ({
+  build: (plan) => buildUnsigned(entry.network, plan),
+  minFee: (plan) => minFee(entry.network, plan),
+  localUnits: (plan, txId) => localUnits(entry, plan, txId),
+  evaluate: (cborHex) => evaluate(entry.network, cborHex),
+});
 
 /** One script run of a plan: what it is, the ledger's purpose for it, and Ogmios's name for that purpose. */
 export type PlanScript = { script: Built; purpose: Purpose; ogmios: Pick<Evaluated, 'purpose' | 'index'>; label: string; units: Units };
@@ -95,8 +102,16 @@ export function withUnits(plan: Plan, units: Units[]): Plan {
   };
 }
 
+/** Whether one script's units are within what a whole transaction may use. localUnits gives a script over them the outcome 'error', also one that succeeds. */
+export const withinTxLimits = (u: Units): boolean => within(u, TX_LIMITS);
 const within = (u: Units, limit: Units): boolean => u.mem <= limit.mem && u.cpu <= limit.cpu;
 const fmt = (u: Units): string => `mem ${u.mem.toLocaleString('en')}, cpu ${u.cpu.toLocaleString('en')}`;
+
+/** The context each script run of the plan is given, in planScripts order. txId is the built transaction's (32 zero bytes before it is built). */
+export function scriptContexts(network: Network, plan: Plan, txId?: Uint8Array): { name: string; purpose: string; context: Data }[] {
+  const model = toModel(network, plan, txId);
+  return planScripts(plan).map((s) => ({ name: s.script.name, purpose: s.label, context: scriptContext(model, s.purpose) }));
+}
 
 /**
  * Each script of the plan evaluated by the judge on the context the model
@@ -105,7 +120,7 @@ const fmt = (u: Units): string => `mem ${u.mem.toLocaleString('en')}, cpu ${u.cp
  * would.
  */
 export function localUnits(entry: Entry, plan: Plan, txId?: Uint8Array): LocalRun[] {
-  const model = toModel(plan, txId);
+  const contexts = scriptContexts(entry.network, plan, txId);
   const scripts = planScripts(plan);
   const dir = mkdtempSync(join(tmpdir(), 'pq-settle-'));
   try {
@@ -120,10 +135,10 @@ export function localUnits(entry: Entry, plan: Plan, txId?: Uint8Array): LocalRu
     for (const [key, { script, at }] of byScript) {
       const file = join(dir, `${key}.flat.hex`);
       writeFileSync(file, script.flatHex);
-      const results = evalCases(entry, file, at.map((i) => ({ id: `s${i}`, args: [scriptContext(model, scripts[i].purpose)] })));
+      const results = evalCases(entry, file, at.map((i) => ({ id: `s${i}`, args: [contexts[i].context] })));
       results.forEach((r, j) => {
         const s = scripts[at[j]];
-        runs[at[j]] = { name: s.script.name, purpose: s.label, outcome: within(r.units, TX_LIMITS) ? r.outcome : 'error', units: r.units };
+        runs[at[j]] = { name: s.script.name, purpose: s.label, outcome: withinTxLimits(r.units) ? r.outcome : 'error', units: r.units };
       });
     }
     return runs;

@@ -1,8 +1,9 @@
 // The write-up's tables, generated: `node src/report.ts` rewrites the part of
-// README.md between the results markers from results/preview.json,
-// results/headroom.json and the challenge's results.jsonl (the record's own
-// scoring rows); `node src/report.ts --check` only says whether README.md is
-// current and exits 1 if it is not. Nothing in the tables is typed by hand.
+// README.md between the results markers from the entry's results file
+// (results/preprod.json: ENTRY names the network), results/headroom.json
+// and the challenge's results.jsonl (the record's own scoring rows);
+// `node src/report.ts --check` only says whether README.md is current and
+// exits 1 if it is not. Nothing in the tables is typed by hand.
 // A step still pending is an error: the write-up shows confirmed
 // transactions only.
 
@@ -28,13 +29,13 @@ import {
   txLink,
   writeOrCheck,
 } from '../../lib/src/report.ts';
-import { explorerLink, parseResults, type Results, type StepRecord } from '../../lib/src/results.ts';
+import { committedResults, explorerLink, parseResults, type Results, type StepRecord } from '../../lib/src/results.ts';
 import { rewardAddress, scriptAddress } from '../../lib/src/wallet.ts';
 import { ENTRY } from './entry.ts';
 import type { Headroom, Shape } from './headroom.ts';
 
 /** The record this demo ran (verifier/PROVENANCE.md). The challenge's record may be a later one. */
-export const RAN = 'maxalexweber1-try13-20261213';
+export const RAN = 'colll78-v8-20261218';
 
 /** The demo's record in the challenge's results.jsonl: `submission`'s promoted line. */
 export type ChallengeRecord = {
@@ -43,7 +44,7 @@ export type ChallengeRecord = {
   pr: number;
   buildsOn: string;
   value: number;
-  runs: { feeRatio: number; wrapperFee: number; wrapperExecFee: number }[];
+  runs: { feeRatio: number; memMax: number; wrapperFee: number; wrapperExecFee: number }[];
 };
 
 export function readChallengeRecord(file = join(REPO_ROOT, 'challenges/plutus-ml-dsa-44/results.jsonl'), submission = RAN): ChallengeRecord {
@@ -61,6 +62,7 @@ export function readChallengeRecord(file = join(REPO_ROOT, 'challenges/plutus-ml
     value: rec.value,
     runs: rec.runs.map((x: any) => ({
       feeRatio: x.metrics.fee_ratio,
+      memMax: x.metrics.mem_max,
       wrapperFee: x.metrics.fidelity_wrapper_fee,
       wrapperExecFee: x.metrics.fidelity_wrapper_exec_fee,
     })),
@@ -109,7 +111,7 @@ function stepsTable(steps: StepRecord[]): string {
     ['l', 'l', 'l', 'r', 'r', 'r', 'r', 'r', 'r'],
     steps.map((s) => {
       const f = feeParts(s);
-      return [`\`${s.step}\``, STEP_TEXT[s.step] ?? '', txLink(s.txHash), int(s.bytes), tada(s.fee), tada(f.exec), tada(f.size), tada(f.refScripts), s.resigns];
+      return [`\`${s.step}\``, STEP_TEXT[s.step] ?? '', txLink(ENTRY.network, s.txHash), int(s.bytes), tada(s.fee), tada(f.exec), tada(f.size), tada(f.refScripts), s.resigns];
     }),
   );
 }
@@ -167,7 +169,7 @@ function scriptsTable(r: Results): string {
     ['Script', 'Hash', 'Size (bytes)', 'Reference-script output'],
     ['l', 'l', 'r', 'l'],
     r.scripts.map((s) => {
-      const ref = s.refUtxo === null ? 'carried in the transaction' : `[\`${short(s.refUtxo.split('#')[0])}#${s.refUtxo.split('#')[1]}\`](${explorerLink(s.refUtxo.split('#')[0])})`;
+      const ref = s.refUtxo === null ? 'carried in the transaction' : `[\`${short(s.refUtxo.split('#')[0])}#${s.refUtxo.split('#')[1]}\`](${explorerLink(ENTRY.network, s.refUtxo.split('#')[0])})`;
       return [s.name, `\`${s.hash}\``, int(s.bytes), ref];
     }),
   );
@@ -176,18 +178,18 @@ function scriptsTable(r: Results): string {
 /** ", <what> in <link to the step's transaction>", if the step is confirmed; links go to transactions only, whose explorer pattern is known. */
 function madeIn(r: Results, step: string, what: string): string {
   const s = r.steps.find((x) => x.step === step && x.status === 'confirmed');
-  return s ? `, ${what} in [\`${short(s.txHash)}\`](${explorerLink(s.txHash)})` : '';
+  return s ? `, ${what} in [\`${short(s.txHash)}\`](${explorerLink(ENTRY.network, s.txHash)})` : '';
 }
 
 function addressesTable(r: Results): string {
   const hash = (name: string): string | undefined => r.scripts.find((s) => s.name === name)?.hash;
   const rows: string[][] = [];
-  if (r.operator) rows.push(['Operator (Ed25519 key: collateral, funding)', addressLink(r.operator)]);
-  if (r.key) rows.push(['ML-DSA-44 public key', `${int(r.key.pk.length / 2)} bytes, blake2b-256 \`${r.key.keyHash}\` (the key itself is in \`results/preview.json\`)`]);
+  if (r.operator) rows.push(['Operator (Ed25519 key: collateral, funding)', addressLink(ENTRY.network, r.operator)]);
+  if (r.key) rows.push(['ML-DSA-44 public key', `${int(r.key.pk.length / 2)} bytes, blake2b-256 \`${r.key.keyHash}\` (the key itself is in \`results/${ENTRY.network.name}.json\`)`]);
   const vault = hash('vault');
-  if (vault) rows.push(['Vault address', addressLink(scriptAddress(fromHex(vault)))]);
+  if (vault) rows.push(['Vault address', addressLink(ENTRY.network, scriptAddress(fromHex(vault)))]);
   const spend = hash('account-spend');
-  if (spend) rows.push(['ML-DSA address (account-spend; the datum names the key)', addressLink(scriptAddress(fromHex(spend)))]);
+  if (spend) rows.push(['ML-DSA address (account-spend; the datum names the key)', addressLink(ENTRY.network, scriptAddress(fromHex(spend)))]);
   const verify = hash('account-verify');
   if (verify) {
     const stake = rewardAddress(fromHex(verify));
@@ -219,9 +221,9 @@ export function renderResults(r: Results, h: Headroom, rec: ChallengeRecord): st
   const steps = confirmedSteps(r);
   const parts = [
     BEGIN,
-    '<!-- Generated by `node src/report.ts` from results/preview.json, results/headroom.json and the challenge\'s results.jsonl. Do not edit by hand. -->',
+    `<!-- Generated by \`node src/report.ts\` from results/${ENTRY.network.name}.json, results/headroom.json and the challenge's results.jsonl. Do not edit by hand. -->`,
     '',
-    `### Transactions (${steps.length}, all confirmed on preview)`,
+    `### Transactions (${steps.length}, all confirmed on ${ENTRY.network.name})`,
     '',
     'The fee is what the chain charged, taken apart: "Execution" is the declared units at 0.0577 lovelace a memory unit and 0.0000721 a step, rounded up; "Size" is 44 lovelace a byte plus 155,381; "Reference scripts" is the rest, which is 15 lovelace a byte of the reference scripts the transaction uses (`test/report.test.ts` checks that it is exactly that).',
     '',
@@ -262,8 +264,8 @@ export function renderResults(r: Results, h: Headroom, rec: ChallengeRecord): st
 }
 
 export function loadInputs(): { r: Results; h: Headroom; rec: ChallengeRecord } {
-  const file = join(ENTRY.root, 'results/preview.json');
-  const r = parseResults(readFileSync(file, 'utf8'), file, ENTRY.keyField);
+  const file = committedResults(ENTRY);
+  const r = parseResults(readFileSync(file, 'utf8'), file, ENTRY);
   const h = JSON.parse(readFileSync(join(ENTRY.root, 'results/headroom.json'), 'utf8')) as Headroom;
   return { r, h, rec: readChallengeRecord() };
 }
