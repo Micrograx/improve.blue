@@ -1,0 +1,6 @@
+{
+  "status": "a projection from timings (src/price.ts); no Cardano network has the builtin",
+  "cpu_constant": 89000000,
+  "cpu_per_word": 28000,
+  "memory": 10
+}
