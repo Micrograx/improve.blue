@@ -6,16 +6,19 @@
 // deterministic and never holds a data string; text from a submission (ids, logins) reaches only
 // `<title>` elements, through `untrustedPlain`. Values that are not finite and times that do not
 // parse are left out, never drawn as `NaN`. Better is always down, whatever the direction:
-// progress runs down and to the right. The look is `style.css`'s, by class: no presentation
+// progress runs down and to the right. On a CPU-timed challenge the line is the chain of
+// head-to-head gains (chain.ts), never the logged values. The look is `style.css`'s, by class: no presentation
 // attribute.
+import { chain, meanRatio, recordAt } from "./chain.ts";
 import { ada, adaCost, isCommit } from "./data.ts";
-import { concat, EMPTY, el, Href, svgAvatar, text, untrustedPlain, type Html } from "./html.ts";
-import { arr, finite, get, strOf, type Json } from "./json.ts";
-import { epoch, minus, outcome, recordIsBaseline, targetText, utc, valueText, ymd } from "./num.ts";
+import { aAttrs, concat, EMPTY, el, Href, svgAvatar, text, untrustedPlain, type Html } from "./html.ts";
+import { arr, asU64, finite, get, strOf, type Json } from "./json.ts";
+import { barFor, epoch, minus, outcome, ratioNeeded, recordIsBaseline, stepPct, targetText, utc, valueText, ymd } from "./num.ts";
 import { rustExp, rustFixed } from "./rustfmt.ts";
 import { rustTrim, splitWhitespace } from "./text.ts";
 
-/** The chart's two sizes: CSS shows one of them. `wide` is 720×260, `narrow` 360×240. */
+/** The chart's two sizes: CSS shows one of them. `wide` is 720×260, `narrow` 360×300, each 38 less
+ * without failed checks. */
 export type ChartSize = "wide" | "narrow";
 
 /** One point: seconds since 1970, value, its `<title>`, and whether the value is only a PR claim
@@ -31,6 +34,8 @@ type Series = {
   /** Pull requests that failed their checks: [time, title]. */
   fails: [number, string][];
   toBeat: number | null;
+  /** Every value is on the chain (chain.ts), not as measured. */
+  chained: boolean;
   /** End of the time axis: `generated_at` (open), else the newest point. */
   now: number;
 };
@@ -39,6 +44,13 @@ type Series = {
  * value claimed at the pull request: such a point is drawn as a dashed hollow dot (`pt-claim`),
  * and its tooltip says "(claim, not measured on main)". */
 export const CLAIM_NOTE = "A dashed dot is a value claimed at the pull request, not measured on main.";
+
+/** Said in a chained chart's text (its accessible description and the note under it). */
+export const CHAIN_NOTE =
+  "The line chains the gain of each record over the one before it, measured on the same samples; a single run reports a different value.";
+
+const isMax = (c: Json): boolean => get(c, "direction") === "maximise";
+const bipsOf = (c: Json): number => asU64(get(c, "min_improvement_bips")) ?? 0;
 
 /** `valueText` with U+2212 for minus, as the page prints numbers. */
 const vt = (c: Json, v: number | null): string => minus(valueText(c, v));
@@ -73,11 +85,12 @@ function who(a: Json): string {
 }
 
 /** `Record: 1.3418, alice-unrolled, 2026-12-03 11:00 UTC`; a value from a PR-stage entry reads
- * `1.3601 (claim, not measured on main)`, as the lineage marks a claim. */
-function pointTitle(c: Json, word: string, v: number | null, a: Json): string {
+ * `1.3601 (claim, not measured on main)`, as the lineage marks a claim. On a chained chart
+ * `chained` says the point's place on the chain, before the measured value. */
+function pointTitle(c: Json, word: string, v: number | null, a: Json, chained = ""): string {
   let s = word;
   if (v !== null) {
-    s += ": " + vt(c, v);
+    s += ": " + (chained === "" ? "" : `${chained}, measured `) + vt(c, v);
     if (get(a, "stage") !== "promotion") s += " (claim, not measured on main)";
   }
   for (const part of [who(a), utc(strOf(get(a, "at")))]) {
@@ -96,10 +109,13 @@ function series(c: Json, generatedAt: string): Series | null {
   if (base === null) return null;
   const attempts = arr(get(c, "attempts"));
   const at = (a: Json): number | null => epoch(strOf(get(a, "at")));
+  const ch = chain(c);
+  const times4 = (ratio: number): string => `${minus(rustFixed(ratio, 4))}×`;
 
   const records: Pt[] = [];
   const triesK: [string, Pt][] = [];
   const fails: [number, string][] = [];
+  const skipped: string[] = [];
   const promoted = attempts.filter((a) => get(a, "status") === "promoted").map(keyOf).filter((k) => k !== "");
   // Attempts are newest first: the first scored entry of an id is its newest.
   attempts.forEach((a, idx) => {
@@ -111,18 +127,32 @@ function series(c: Json, generatedAt: string): Series | null {
     const word = outcome(stage, status)[1];
     const by = strOf(get(a, "by"));
     if (status === "promoted") {
-      if (v !== null) records.push({ t, v, title: pointTitle(c, word, v, a), claim: false, by });
+      if (v === null) return;
+      const step = ch?.of.get(a);
+      if (step === undefined) records.push({ t, v, title: pointTitle(c, word, v, a), claim: false, by });
+      else {
+        const before = step === ch!.steps[0] ? "the baseline" : "the record before it";
+        const place = `${vt(c, step.v)} cumulative, ${times4(step.ratio)} ${before}`;
+        records.push({ t, v: step.v, title: pointTitle(c, word, v, a, place), claim: false, by });
+      }
     } else if (status === "valid_claim_better" || status === "valid_not_promoted") {
       const key = keyOf(a);
       if (v === null) return;
-      if (promoted.includes(key) || (key !== "" && triesK.some(([k]) => k === key))) return;
+      if (promoted.includes(key) || (key !== "" && (skipped.includes(key) || triesK.some(([k]) => k === key)))) return;
       // A later decision on main (newer, so already seen) names the outcome.
       const later =
         key === ""
           ? undefined
           : attempts.slice(0, idx).find((b) => keyOf(b) === key && get(b, "stage") === "promotion");
       const w = later !== undefined ? outcome("promotion", strOf(get(later, "status")))[1] : word;
-      triesK.push([key, { t, v, title: pointTitle(c, w, v, a), claim: stage !== "promotion", by }]);
+      const claim = stage !== "promotion";
+      if (ch === null) triesK.push([key, { t, v, title: pointTitle(c, w, v, a), claim, by }]);
+      else {
+        // Without a ratio it has no place on the chain, nor has an older entry in its stead.
+        const ratio = meanRatio(a);
+        if (ratio === null) skipped.push(key);
+        else triesK.push([key, { t, v: recordAt(ch, t) * ratio, title: pointTitle(c, w, v, a, `${times4(ratio)} the record`), claim, by }]);
+      }
     } else if (status === "rejected" && stage !== "promotion") {
       fails.push([t, pointTitle(c, word, null, a)]);
     }
@@ -151,7 +181,9 @@ function series(c: Json, generatedAt: string): Series | null {
   const tries = triesK.map(([, p]) => p);
   tries.sort((a, b) => a.t - b.t);
   fails.sort((a, b) => a[0] - b[0]);
-  return { records, tries, fails, toBeat: finite(get(c, "to_beat")), now };
+  let toBeat = finite(get(c, "to_beat"));
+  if (ch !== null && toBeat !== null) toBeat = barFor(isMax(c), ch.steps.at(-1)!.v, bipsOf(c))?.[0] ?? null;
+  return { records, tries, fails, toBeat, chained: ch !== null, now };
 }
 
 /** The time axis: monotone, but not linear. Each gap between consecutive events (the baseline,
@@ -348,19 +380,25 @@ export function summary(c: Json): string | null {
   ).length;
   let s = `Baseline ${vt(c, base)}`;
   const closed = get(c, "state") === "closed";
-  if (recordIsBaseline(c)) s += "; no record yet";
+  const ch = chain(c);
+  if (ch !== null) {
+    const r = finite(get(c, "record", "value"));
+    s += `; ${closed ? "final record" : "record"} ${vt(c, ch.steps.at(-1)!.v)} cumulative`;
+    if (r !== null) s += ` (measured ${vt(c, r)})`;
+  } else if (recordIsBaseline(c)) s += "; no record yet";
   else {
     const r = finite(get(c, "record", "value"));
     if (r !== null) s += `; ${closed ? "final record" : "record"} ${vt(c, r)}`;
   }
   if (!closed) {
     const t = targetText(c);
-    if (t !== null) s += `; to set a record: ${minus(t)}`;
+    if (t !== null) s += `; to set a record: ${ch === null ? minus(t) : `${ratioNeeded(isMax(c), bipsOf(c))} the record on the same samples`}`;
   }
   for (const [label, v] of goals(c)) s += `; ${label}: ${minus(vt(c, v))}`;
-  const better = get(c, "direction") === "maximise" ? "higher" : "lower";
+  const better = isMax(c) ? "higher" : "lower";
   const n = records === 1 ? "1 record" : `${records} records`;
   s += `. ${n} since the baseline; ${better} is better, drawn down.`;
+  if (ch !== null) s += " " + CHAIN_NOTE;
   const sr = series(c, "");
   if (sr !== null && sr.tries.some((p) => p.claim)) s += " " + CLAIM_NOTE;
   return s;
@@ -368,7 +406,28 @@ export function summary(c: Json): string | null {
 
 const pad = (n: number, w: number): string => String(n).padStart(w, "0");
 
-/** The record chart, an image labelled with `summary`: an area under a step line through the
+/** For each point in order, the height of its face's centre: the first of `lifts` (below its dot;
+ * negative above) that is inside `lo..hi` and at least `gap` from every face already placed, else
+ * the one inside that is farthest from them. Adds each to `placed`. */
+export function layFaces(
+  pts: readonly { x: number; y: number }[], lifts: readonly number[], gap: number, lo: number, hi: number, placed: { x: number; y: number }[],
+): number[] {
+  return pts.map(({ x, y }) => {
+    let best = clamp(y + (lifts[0] ?? 0), lo, hi);
+    let far = -1;
+    for (const d of lifts) {
+      const at = y + d;
+      if (at < lo || at > hi) continue;
+      const near = Math.min(...placed.map((q) => Math.hypot(q.x - x, q.y - at)));
+      if (near > far) [best, far] = [at, near];
+      if (near >= gap) break;
+    }
+    placed.push({ x, y: best });
+    return best;
+  });
+}
+
+/** The record chart, a group labelled with `summary`: an area under a step line through the
  * baseline and each record (a dot per record), hollow dots for other scored attempts, ticks for
  * failures, and the bar to beat as a dashed line while open. With a `[cost]` in lovelace a
  * right-hand axis gives each tick's cost per check in ada (the baseline's cost divided by the
@@ -382,16 +441,17 @@ export function recordChart(c: Json, generatedAt: string, size: ChartSize): Html
   // The baseline's cost per check, when the chart has an ada axis.
   const ac = adaCost(c);
   const was = ac === null ? null : ac[1];
-  const [w, h, l, r, top] =
+  const [w, full, l, r, top] =
     size === "wide"
       ? was === null
         ? [720, 260, 64, 24, 16]
         : [720, 260, 64, 76, 16]
       : was === null
-        ? [360, 240, 48, 12, 14]
-        : [360, 240, 48, 58, 14];
-  const bottom = h - 62; // the plot's floor; dates, then the failure band, below it
-  const maxi = get(c, "direction") === "maximise";
+        ? [360, 300, 48, 12, 14]
+        : [360, 300, 48, 58, 14];
+  const bottom = full - 62; // the plot's floor; dates, then the failure band if any, below it
+  const h = s.fails.length > 0 ? full : bottom + 24;
+  const maxi = isMax(c);
   const speedup = vt(c, 1).endsWith("×");
   const closed = get(c, "state") === "closed";
 
@@ -409,6 +469,10 @@ export function recordChart(c: Json, generatedAt: string, size: ChartSize): Html
   const t1 = s.now > t0 ? s.now : t0 + 86_400;
   const ts = new TimeScale(t0, t1, allT);
   const x = (t: number): number => l + ts.frac(t) * (w - l - r);
+  // When the line, drawn from its first point to the end of the axis, reaches `xx`: style.css shows
+  // a mark `pop dN` N twentieths of the way through.
+  const [lineX, lineEnd] = [x(s.records[0]!.t), x(t1)];
+  const pop = (xx: number): string => `pop d${lineEnd > lineX ? clamp(Math.round((20 * (xx - lineX)) / (lineEnd - lineX)), 0, 20) : 0}`;
   const cx = (v: number): string => coord(v, w);
   const cy = (v: number): string => coord(v, h);
   const line = (cls: string, x1: number, x2: number, y1: number, y2: number, body: Html): Html => {
@@ -442,45 +506,48 @@ export function recordChart(c: Json, generatedAt: string, size: ChartSize): Html
   const heights = (xx: number, yy: number): [number, number][] =>
     Array.from({ length: h }, (_, k): [number, number][] => [[xx, yy - k], [xx, yy + k]]).flat();
   /** Along a line: from its start to its end, first at the preferred height, then on its
-   * other side; then any height at its start. */
+   * other side, then further and further off on the preferred side (up to 30); then any height at
+   * its start. */
   const along = (prefer: number, other: number): [number, number][] => {
     const xs = Array.from({ length: Math.ceil((w - r - l) / 6) }, (_, k) => l + 6 + 6 * k);
-    return [...xs.map((xx): [number, number] => [xx, prefer]), ...xs.map((xx): [number, number] => [xx, other]), ...heights(l + 6, prefer)];
+    const away = Array.from({ length: 15 }, (_, k) => prefer + Math.sign(prefer - other) * 2 * (k + 1));
+    return [...[prefer, other, ...away].flatMap((yy) => xs.map((xx): [number, number] => [xx, yy])), ...heights(l + 6, prefer)];
   };
 
-  // Who: each person's GitHub avatar, in a ring, under each record (clear of the step down into
-  // it) and on each other scored attempt's dot. A login that fails `Href.user`'s rule gets none.
-  // The `<title>` is the point's own.
+  // Who: each person's GitHub avatar, in a ring, linked to their profile: under each record (clear
+  // of the step down into it) and on each other scored attempt's dot, or further off, joined to
+  // the dot by a stem, where faces would pile up. A login that fails `Href.user`'s rule gets none.
+  // The `<title>` is the point's own, and where the link goes.
+  const stems: Html[] = [];
   const faces: Html[] = [];
-  const face = (p: Pt, sz: number, lift: number, ring: string): Html | null => {
-    const src = Href.avatar(p.by, 64);
-    if (src === null) return null;
-    // Under the point, unless that would reach below the plot onto the dates: then above it. A
-    // face on its dot (lift 0) stays there.
-    const yv = y(p.v);
+  const placed: { x: number; y: number }[] = [];
+  const lay = (pts: readonly Pt[], sz: number, lifts: readonly number[], gap: number, ring: string): Html[] => {
     const rr = sz / 2 + 2;
-    const py0 = yv + lift + rr <= bottom ? yv + lift : yv - lift;
-    const px = x(p.t);
-    const py = clamp(py0, rr, h - rr);
-    drawn.push([px - rr, py - rr, px + rr, py + rr]);
-    return el(
-      "g",
-      [],
-      concat([
-        el("circle", [["class", ring], ["cx", cx(px)], ["cy", cy(py)], ["r", rustFixed(sz / 2 + 1.5, 1)]], EMPTY),
-        svgAvatar(src, "av-img", px - sz / 2, py - sz / 2, sz),
-        el("title", [], untrustedPlain(p.title)),
-      ]),
-    );
+    const who = pts.filter((p) => Href.avatar(p.by, 64) !== null);
+    const at = who.map((p) => ({ x: x(p.t), y: y(p.v) }));
+    return layFaces(at, lifts, gap, rr, bottom - rr, placed).map((py, i) => {
+      const p = who[i]!;
+      const { x: px, y: dot } = at[i]!;
+      drawn.push([px - rr, py - rr, px + rr, py + rr]);
+      if (Math.abs(py - dot) > rr + 12) stems.push(line(`stem ${pop(px)}`, px, px, dot, py, EMPTY));
+      return aAttrs(
+        Href.user(p.by),
+        [["class", `face ${pop(px)}`]],
+        concat([
+          el("circle", [["class", ring], ["cx", cx(px)], ["cy", cy(py)], ["r", rustFixed(sz / 2 + 1.5, 1)]], EMPTY),
+          svgAvatar(Href.avatar(p.by, 64)!, "av-img", px - sz / 2, py - sz / 2, sz),
+          el("title", [], concat([untrustedPlain(p.title), text(" · "), untrustedPlain(p.by), text(" on GitHub")])),
+        ]),
+      );
+    });
   };
-  for (const p of s.tries) {
-    const f = face(p, 14, 0, "av-ring av-try");
-    if (f !== null) faces.push(f);
-  }
-  for (const p of s.records.slice(1)) {
-    const f = face(p, 22, 20, "av-ring");
-    if (f !== null) faces.push(f);
-  }
+  // The records first, so that they get the best places; the others are drawn under them.
+  const [recs, tries] = [s.records.slice(1), s.tries];
+  const recFaces =
+    size === "wide" ? lay(recs, 22, [20, 44, 68, -20, -44], 21, "av-ring") : lay(recs, 17, [17, 36, 55, 74, -17, -36], 17, "av-ring");
+  const tryFaces =
+    size === "wide" ? lay(tries, 14, [0, -16, 16, -32, 32], 15, "av-ring av-try") : lay(tries, 11, [0, -13, 13, -26, 26], 12, "av-ring av-try");
+  faces.push(...tryFaces, ...recFaces);
   for (const q of [...s.tries, ...s.records]) drawn.push([x(q.t) - 4, y(q.v) - 4, x(q.t) + 4, y(q.v) + 4]);
   for (const v of [...gs.map((g) => g[1]), ...(s.toBeat !== null && !closed ? [s.toBeat] : [])]) drawn.push([l, y(v) - 1, w - r, y(v) + 1]);
 
@@ -553,8 +620,6 @@ export function recordChart(c: Json, generatedAt: string, size: ChartSize): Html
       [
         ["class", "rec-line"],
         ["d", d],
-        // The draw animation's dash is the whole line, however long it is.
-        ["pathLength", "1"],
       ],
       EMPTY,
     ),
@@ -569,7 +634,7 @@ export function recordChart(c: Json, generatedAt: string, size: ChartSize): Html
   const firstPt = s.records[0]!;
   const lineLabels: Html[] = [];
   const endWord = onlyBase ? "Baseline" : closed ? "Final record" : "Record";
-  lineLabels.push(place("rec-label rec-now", "end", `${endWord} ${vt(c, last)}`, heights(endX, endY - 18 >= top ? endY - 8 : endY + 16)));
+  lineLabels.push(place(`rec-label rec-now ${pop(endX)}`, "end", `${endWord} ${vt(c, last)}${s.chained ? " cumulative" : ""}`, heights(endX, endY - 18 >= top ? endY - 8 : endY + 16)));
   if (!onlyBase) {
     const [bx, by] = [x(firstPt.t), y(firstPt.v)];
     // Above (the line steps down from it), unless that would cut its text off at the picture's
@@ -583,10 +648,13 @@ export function recordChart(c: Json, generatedAt: string, size: ChartSize): Html
     const ty = y(s.toBeat);
     const parts: Html[] = [line("", l, w - r, ty, ty, EMPTY)];
     const tt = targetText(c);
+    // On a chain a value would be read against the wrong scale: the step instead.
+    const pct = stepPct(bipsOf(c));
+    const chainedBar = pct === null ? "bar: any improvement" : `bar: ${pct} past ${size === "wide" ? "the " : ""}record`;
     if (tt !== null) {
       // Under the line (the bar is always better than the record, so below it) and at its start,
       // where the line is still up at the baseline and the newest faces are not.
-      parts.push(place("", "start", `bar ${minus(tt)}`, along(ty + 14, ty - 5)));
+      parts.push(place("", "start", s.chained ? chainedBar : `bar ${minus(tt)}`, along(ty + 14, ty - 5)));
     }
     body.push(el("g", [["class", "bar-line"]], concat(parts)));
   }
@@ -604,12 +672,14 @@ export function recordChart(c: Json, generatedAt: string, size: ChartSize): Html
   if (gl.length > 0) body.push(el("g", [["class", "goal-line"]], concat(gl)));
   body.push(...lineLabels);
 
+  if (stems.length > 0) body.push(el("g", [], concat(stems)));
+
   // points
   const pts: Html[] = [];
   const dot = (cls: string, p: Pt, rr: string): Html =>
     el(
       "circle",
-      [["class", cls], ["cx", cx(x(p.t))], ["cy", cy(y(p.v))], ["r", rr]],
+      [["class", `${cls} ${pop(x(p.t))}`], ["cx", cx(x(p.t))], ["cy", cy(y(p.v))], ["r", rr]],
       el("title", [], untrustedPlain(p.title)),
     );
   for (const p of s.tries) pts.push(dot(p.claim ? "pt pt-try pt-claim" : "pt pt-try", p, "3.5"));
@@ -634,7 +704,7 @@ export function recordChart(c: Json, generatedAt: string, size: ChartSize): Html
     [
       ["class", size === "wide" ? "chart chart-wide" : "chart chart-narrow"],
       ["viewBox", `0 0 ${rustFixed(w, 0)} ${rustFixed(h, 0)}`],
-      ["role", "img"],
+      ["role", "group"],
       ["aria-label", label],
     ],
     concat(body),

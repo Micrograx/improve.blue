@@ -27,13 +27,14 @@ const HUB = `<header class="site-header"><nav><details class="menu"><summary>Cha
   <footer class="site-footer"><a href="challenges.json">Data</a></footer>`;
 
 /** A page with `body`, its scripts run as a browser runs them. `wide` is what the 720 px media query says. */
-async function load(body, { url = "https://improve.blue/", wide = true, stored = null, state = null } = {}) {
+async function load(body, { url = "https://improve.blue/", wide = true, stored = null, state = null, observer = null } = {}) {
   const dom = new JSDOM(`<!doctype html><html lang="en"><head></head><body data-root="">${body}</body></html>`, { url, runScripts: "outside-only", pretendToBeVisual: true });
   const w = dom.window;
   // jsdom's own DOMContentLoaded first: the scripts below then see exactly one.
   if (w.document.readyState !== "complete") await new Promise((r) => w.addEventListener("load", r));
   const media = { matches: wide, listeners: [], addEventListener: (_, f) => media.listeners.push(f) };
   w.matchMedia = () => media;
+  if (observer !== null) w.IntersectionObserver = observer;
   w.scrolled = [];
   w.Element.prototype.scrollIntoView = function () { w.scrolled.push(this.id); };
   w.fetch = () => Promise.resolve({ ok: state !== null, json: () => Promise.resolve(state) });
@@ -165,4 +166,64 @@ test("the pull request count is of all of them, not of the 50 listed", { skip },
   assert.deepEqual(await words(1), ["1 open pull request touches this challenge (as of just now):", 1]);
   assert.deepEqual(await words(50), ["50 open pull requests touch this challenge (as of just now):", 50]);
   assert.deepEqual(await words(63), ["63 open pull requests touch this challenge (as of just now). The first 50:", 50]);
+});
+
+// jsdom has no layout and no IntersectionObserver: this one reports what a test says is seen.
+function observer() {
+  const made = [];
+  return {
+    made,
+    Observer: class {
+      constructor(f, options) { Object.assign(this, { f, options, on: [] }); made.push(this); }
+      observe(e) { this.on.push(e); }
+      unobserve(e) { this.on = this.on.filter((x) => x !== e); }
+    },
+  };
+}
+const CHARTS = '<svg class="chart chart-wide"></svg><svg class="chart chart-narrow"></svg>';
+const chartClasses = (p) => [...p.w.document.querySelectorAll("svg")].map((e) => e.getAttribute("class"));
+
+/** What an observer reports of `e`: `ratio` of its height is on a screen `screen` px high. */
+const seen = (e, ratio, height = 400, screen = 900) => ({
+  target: e, isIntersecting: ratio > 0, intersectionRatio: ratio, intersectionRect: { height: ratio * height }, rootBounds: { height: screen },
+});
+
+test("a graph waits until most of it is seen, then draws once", { skip }, async () => {
+  const { made, Observer } = observer();
+  const p = await load(CHARTS, { observer: Observer });
+  assert.deepEqual(chartClasses(p), ["chart chart-wide chart-wait", "chart chart-narrow chart-wait"]);
+  const [io] = made;
+  const [wide, narrow] = io.on;
+  // Its top half is on screen as the page opens: the steps and faces are still below the fold.
+  io.f([seen(wide, 0.55), seen(narrow, 0)]);
+  assert.deepEqual(chartClasses(p), ["chart chart-wide chart-wait", "chart chart-narrow chart-wait"]);
+  const timers = [];
+  p.w.setTimeout = (f, ms) => timers.push([f, ms]);
+  io.f([seen(wide, 0.85)]);
+  assert.deepEqual(chartClasses(p), ["chart chart-wide chart-play", "chart chart-narrow chart-wait"]);
+  assert.deepEqual(io.on, [narrow]);
+  // Once drawn (1.85 s) it is a plain graph again: nothing is left to replay on a resize.
+  assert.equal(timers.length, 1);
+  assert.ok(timers[0][1] > 1850);
+  timers[0][0]();
+  assert.deepEqual(chartClasses(p), ["chart chart-wide", "chart chart-narrow chart-wait"]);
+});
+
+test("a graph taller than the screen draws when it fills most of it", { skip }, async () => {
+  const { made, Observer } = observer();
+  const p = await load(CHARTS, { observer: Observer });
+  const [io] = made;
+  const [wide] = io.on;
+  io.f([seen(wide, 0.3, 560, 340)]); // half the screen
+  assert.equal(chartClasses(p)[0], "chart chart-wide chart-wait");
+  io.f([seen(wide, 0.4, 560, 340)]); // two thirds of it
+  assert.equal(chartClasses(p)[0], "chart chart-wide chart-play");
+  // It is told at every twentieth on the way, not only at the two ends.
+  const t = io.options.threshold;
+  for (let i = 1; i < t.length; i++) assert.ok(t[i] - t[i - 1] < 0.051, `${t}`);
+  assert.ok(t[0] <= 0.1 && t.at(-1) >= 0.8, `${t}`);
+});
+
+test("a browser that cannot say what is seen shows the finished graph", { skip }, async () => {
+  assert.deepEqual(chartClasses(await load(CHARTS)), ["chart chart-wide", "chart chart-narrow"]);
 });
