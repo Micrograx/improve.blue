@@ -176,15 +176,25 @@ function themeIcon(cls: string, shapes: [string, string][]): Html {
   );
 }
 
-/** The `<details>` Challenges menu: works with keyboard and touch without a script. After the
- * challenges, a "Friends" group links to each friend's site (one whose URL is not https is left
- * out, and with none left the group is too). */
-function menu(items: MenuItem[], home: Href | null, friends: readonly Friend[] = FRIENDS): Html {
+/** A `<details>` menu of the header: works with keyboard and touch without a script. */
+function dropdown(label: string, panel: Html[]): Html {
   const chevron = el(
     "svg",
     [["class", "chev"], ["aria-hidden", "true"], ["focusable", "false"], ["viewBox", "0 0 10 10"], ["width", "10"], ["height", "10"]],
     el("path", [["d", "M2 3.5 L5 6.5 L8 3.5"]], EMPTY),
   );
+  return el(
+    "details",
+    [["class", "menu"]],
+    concat([
+      el("summary", none, concat([text(`${label} `), chevron])),
+      el("div", [["class", "menupanel"]], concat(panel)),
+    ]),
+  );
+}
+
+/** The Challenges menu: the open challenges, the upcoming ones, and a link to all of them. */
+function menu(items: MenuItem[], home: Href | null): Html {
   const panel: Html[] = [];
   const group = (label: string): Html => el("p", [["class", "mgroup"]], text(label));
   if (items.some((it) => it.href !== null)) panel.push(group("Open now"));
@@ -206,6 +216,13 @@ function menu(items: MenuItem[], home: Href | null, friends: readonly Friend[] =
     ]);
     panel.push(it.href !== null ? aAttrs(it.href, [["class", "mi"]], body) : el("div", [["class", "mi soon"]], body));
   }
+  panel.push(aAttrs(home, [["class", "all"]], text("All challenges →")));
+  return dropdown("Challenges", panel);
+}
+
+/** The Friends' challenges menu: a link to each friend's site (one whose URL is not https is
+ * left out, and with none left the menu is too). */
+function friendsMenu(friends: readonly Friend[] = FRIENDS): Html {
   const pals: Html[] = [];
   for (const f of friends) {
     const h = Href.external(f.url);
@@ -218,20 +235,11 @@ function menu(items: MenuItem[], home: Href | null, friends: readonly Friend[] =
     ]);
     pals.push(aAttrs(h, [["class", "mi"]], body));
   }
-  if (pals.length > 0) panel.push(group("Friends"), ...pals);
-  panel.push(aAttrs(home, [["class", "all"]], text("All challenges →")));
-  return el(
-    "details",
-    [["class", "menu"]],
-    concat([
-      el("summary", none, concat([text("Challenges "), chevron])),
-      el("div", [["class", "menupanel"]], concat(panel)),
-    ]),
-  );
+  return pals.length > 0 ? dropdown("Friends' challenges", pals) : EMPTY;
 }
 
-/** The header: the brand, the menu (a plain Challenges link where there is none), People, How it
- * works, the "Bring your agent" button and the theme toggle. */
+/** The header: the brand, the Challenges menu (a plain link where there is none), People, How it
+ * works, the Friends' challenges menu, the "Bring your agent" button and the theme toggle. */
 function header(cfg: SiteConfig, nav: Nav, items: MenuItem[] | null): Html {
   const challenges = items !== null ? menu(items, nav.home) : a(nav.home, text("Challenges"));
   return el(
@@ -242,7 +250,7 @@ function header(cfg: SiteConfig, nav: Nav, items: MenuItem[] | null): Html {
       el(
         "nav",
         [["class", "top"], ["aria-label", "Site"]],
-        concat([challenges, a(nav.people, text("People")), a(nav.how, text("How it works"))]),
+        concat([challenges, a(nav.people, text("People")), a(nav.how, text("How it works")), friendsMenu()]),
       ),
       aAttrs(nav.join, [["class", "button small"]], text("Bring your agent")),
       // Shown by the page script once it can switch themes.

@@ -51,7 +51,7 @@ test("check_links finds broken links", () => {
   assert.ok(p.some((x) => x.includes("not relative, nor under the base URL")));
   assert.ok(p.some((x) => x.includes("no such id on the target page")));
   assert.ok(p.some((x) => x.includes("no such file")));
-  // A friend's site (the Challenges menu) is allowed, as a challenge's own [[links]] are.
+  // A friend's site (the Friends' challenges menu) is allowed, as a challenge's own [[links]] are.
   assert.ok(!p.some((x) => x.includes(FRIENDS[0]!.url)));
   // So is a transaction on the preview explorer (a closed challenge's results), and nothing else there.
   assert.deepEqual(p.filter((x) => x.includes(TX)), [`index.html: href="${TX}no-hash": not a transaction hash`]);

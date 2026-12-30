@@ -127,11 +127,17 @@ test("a menu group with no items has no label", () => {
   assert.ok(!onlySoon.includes(">Open now<") && onlySoon.includes(">Coming up<"));
 });
 
-test("the menu ends with a Friends group linking off the site", () => {
+test("friends' challenges have a menu of their own, last in the nav, linking off the site", () => {
   const t = page(shell({ menu: [item(Href.internal("a/index.html", 0), null)] }), main);
-  const g = t.indexOf('<p class="mgroup">Friends</p><a href="https://rssgov.xyz/index.html" class="mi" rel="noopener noreferrer">');
-  assert.ok(g > t.indexOf(">Open now<") && g < t.indexOf('class="all"'), t);
-  assert.ok(t.includes("<b>RSS-Gov</b>"));
+  const [, own, friends] = t.split('<details class="menu">');
+  assert.ok(own!.startsWith("<summary>Challenges ") && !own!.includes("rel=\"noopener"), own);
+  assert.match(friends!, /^<summary>Friends(&#39;|') challenges /);
+  const panel = friends!.slice(0, friends!.indexOf("</details>"));
+  for (const [name, url] of [["RSS-Gov", "https://rssgov.xyz/index.html"], ["Gigsy", "https://gigsy-demo.vercel.app/challenges"]]) {
+    assert.ok(panel.includes(`<a href="${url}" class="mi" rel="noopener noreferrer">`), panel);
+    assert.ok(panel.includes(`<b>${name}</b>`), panel);
+  }
+  assert.ok(own!.includes(">How it works</a>") && friends!.includes("</details></nav>"), t);
 });
 
 test("menu items render cost, headline and when", () => {
@@ -227,7 +233,9 @@ test("notFound links absolutely under the base URL and loads its sheets", () => 
     assert.ok(t.includes(want), want);
   }
   assert.ok(!/(href|src)="(?!https:|#)/.test(t));
-  assert.ok(!t.includes('<details class="menu">'));
+  // No data, so Challenges is a plain link; the friends' menu needs none.
+  assert.equal(t.split('<details class="menu">').length, 2);
+  assert.ok(!t.includes("<summary>Challenges"));
   assert.ok(t.includes('<a href="https://improve.blue/index.html" rel="noopener noreferrer">Challenges</a>'));
   // A refused base URL: blank icon, no sheets, plain spans.
   const bad = notFound(cfg, "ftp://x", AT);
