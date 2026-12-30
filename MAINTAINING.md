@@ -325,12 +325,28 @@ downloads stay. In one pull request:
    `stuck` ids, and no submission for it is open.
 2. Set `status = "closed"` in its `challenge.toml`.
 3. Write `challenges/<slug>/closing.toml`: the date, the result, why it
-   closed, the demo and what is left to try
-   (`challenges/aiken-lms/closing.toml` is an example;
-   `web/src/closing.ts` checks it). It needs the challenge's demo in
-   `outcomes/<slug>/`: each `[[tx]]` names a confirmed step of its
-   `results/preview.json`, and the page takes the numbers from there. When
-   the demo ran an earlier record (`ran`), the page says so.
+   closed, what was measured and what is left to try (`web/src/closing.ts`
+   checks it). The evidence is in `outcomes/<slug>/results/`, and the page
+   takes every number from there. Use one of two forms, not both:
+   - A testnet demo: `[demo]` (`ran`, `summary`, `refused`) and `[[tx]]`
+     (`step`, `label`). The evidence is `preview.json` or `preprod.json`,
+     named for the testnet the demo ran on, and its `network` and `magic`
+     must be that testnet's (preview 2, preprod 1). Keep exactly one of the
+     two: with both, neither or a mismatch, the site build fails. The page's
+     links go to that network's explorer; name the network in `summary`.
+     Each `[[tx]]` names a confirmed step of the file.
+     `challenges/aiken-lms/closing.toml` is an example.
+   - A comparison: `[bench]` (`ran`, `summary`, `note`) and up to 8 `[[row]]`
+     (`label`). Each `label` names a row of `bench.json`, and `ran` must be
+     the one in `bench.json`. The page itself adds "No Cardano network has
+     this builtin." to the table. The `note` is always shown under the table:
+     say there what is a projection. `run` and `commit` in `bench.json` are the
+     CI run whose timing set the builtin's price, and the page says so.
+
+   `ran` is this challenge's own submission, the one compared with this
+   challenge's final record, even when a comparison also uses another
+   challenge's program. When the two differ, the page says an earlier record
+   was used.
 4. Say so in the challenge's `README.md`, `PROMPT.md`, `SUBMITTING.md` and
    `context.toml` (`plain`), and in the root README's table. If the README's
    entry steps are for it, move them to an open challenge, with
@@ -339,7 +355,8 @@ downloads stay. In one pull request:
 The page then opens with "Results" and "Pick up the work", and the home page
 lists the challenge after the open ones. A `closing.toml` that does not check
 is left out with a `web: warning:` line in the Site run's log, and the page
-is the plain closed one. To reopen a challenge, set `status = "open"`: the
+is the plain closed one (a demo whose network is in doubt, above, fails the
+build instead). To reopen a challenge, set `status = "open"`: the
 file is not read until it closes again.
 
 ## plutus-v4-cost-redteam
@@ -466,10 +483,11 @@ against cb; nothing runs it. Every page of `web/` differs from cb's since it loa
 ## More than one challenge
 
 The repository has nine challenges: aiken-lms and plutus-slh-dsa, closed
-on 2026-12-21; dijkstra-wallet, a draft; and the open plutus-v4-cost-redteam, plutus-falcon-512, plutus-ml-dsa-44,
-slhdsa128s-verify, slhdsa-shake128s-verify and mldsa44-verify (C with x86_64 and
+on 2026-12-21; plutus-ml-dsa-44 and mldsa44-verify, closed on 2026-12-30; and the open
+dijkstra-wallet, plutus-v4-cost-redteam, plutus-falcon-512, slhdsa128s-verify and
+slhdsa-shake128s-verify. mldsa44-verify is C with x86_64 and
 aarch64 backends, judged with the C verify kit in its `judge/ckit/`, not a
-cb kit; its judge
+cb kit. Its judge
 needs Linux x86_64 with seccomp, Valgrind and a CPU with AVX2, POPCNT,
 BMI1, BMI2 and ADX, which every GitHub x86_64 runner has, and fails as
 infrastructure without them; its build writes nine outputs, the four
@@ -481,7 +499,7 @@ x86_64, `gcc-13-aarch64-linux-gnu`, `libc6-dev-arm64-cross` and
 `qemu-user-static` (about 360 MB, 4 to 9 s), on aarch64
 `binutils-x86-64-linux-gnu`, with `sudo apt-get` on a runner; its bench
 ends `unstable`, an infrastructure failure, on some CPU models more than
-others: 11 benches in 12 on the Intel Xeon 6973P-C, 2026-12-12).
+others: 11 benches in 12 on the Intel Xeon 6973P-C, 2026-12-12.
 plutus-falcon-512 is Falcon-512 in raw UPLC, with plutus-ml-dsa-44's kit.
 slhdsa128s-verify (SLH-DSA-SHA2-128s in C) and slhdsa-shake128s-verify
 (SLH-DSA-SHAKE-128s) have one judge between them: mldsa44-verify's kit at version 2, which adds the x86 SHA-256
