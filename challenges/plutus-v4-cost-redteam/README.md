@@ -87,7 +87,9 @@ call it. It uses two binaries, which `setup.sh` puts in `judge/bin/`:
 - `uplc`, the Haskell evaluator of
   [IntersectMBO/plutus](https://github.com/IntersectMBO/plutus) at commit
   `3aa9fa516d6a741bd9cf4eb286120101e9780160`, run under builtin semantics
-  variant G and cost model E, which are Plutus V4's there;
+  variant G and cost model E, which are Plutus V4's there. It has one change,
+  `judge/haskell/uplc-decode-first.patch`: all of a script is decoded before
+  any of it runs ([SCORING.md](SCORING.md));
 - `admit`, in `judge/haskell/`, which calls the ledger's own
   `deserialiseScript` for Plutus V4 at protocol version 12.
 
